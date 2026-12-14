@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -92,11 +93,14 @@ var (
 	reFirstGemText         = regexp.MustCompile(`"parts"\s*:\s*\[\s*\{\s*"text"\s*:\s*"((?:\\.|[^"\\]){1,600})`)
 	reFirstOAIUser         = regexp.MustCompile(`"role"\s*:\s*"user"\s*,\s*"content"\s*:\s*"((?:\\.|[^"\\]){1,600})`)
 	reFirstOAIUser2        = regexp.MustCompile(`"content"\s*:\s*"((?:\\.|[^"\\]){1,600})"\s*,\s*"role"\s*:\s*"user"`)
+	reFirstOAIUserArr      = regexp.MustCompile(`"role"\s*:\s*"user"\s*,\s*"content"\s*:\s*\[\s*\{\s*"type"\s*:\s*"text"\s*,\s*"text"\s*:\s*"((?:\\.|[^"\\]){1,600})`)
 	reMultiTurnRole        = regexp.MustCompile(`"role"\s*:\s*"(?:model|assistant|tool)"`)
 	reSeverityNum          = regexp.MustCompile(`"severity"\s*:\s*(\d+)`)
 	reTopKeyAfterTurnArray = regexp.MustCompile(`\]\s*,\s*"(?:generationConfig|systemInstruction|system_instruction|safetySettings|toolConfig|stream|temperature|max_tokens|max_completion_tokens|thinking|reasoning_effort)"\s*:`)
 	reToolsKeyAfterArray   = regexp.MustCompile(`\]\s*,\s*"tools"\s*:\s*\[`)
 	reSysMsgInner          = regexp.MustCompile(`(?s)<SYSTEM_MESSAGE>\s*(.*?)\s*</SYSTEM_MESSAGE>`)
+	reOpenClawDiscordBody  = regexp.MustCompile(`(?s)UNTRUSTED Discord message body\s*\n(.*?)\n<<<END_EXTERNAL_UNTRUSTED_CONTENT`)
+	reOpenClawMetaBlock    = regexp.MustCompile(`(?s)(?:Conversation info|Sender)\s*\(untrusted metadata\):\s*` + "```" + `json\s*\{.*?\}\s*` + "```" + `\s*`)
 )
 
 func shortSHA1Hex(s string) string {
@@ -122,7 +126,26 @@ func isSystemInjectedText(txt string) bool {
 		strings.HasPrefix(t, "<SYSTEM_MESSAGE>") ||
 		strings.HasPrefix(t, "<CONTEXT_SUMMARY>") ||
 		strings.HasPrefix(t, "<EPHEMERAL_MESSAGE>") ||
-		strings.HasPrefix(t, "The following is an <EPHEMERAL_MESSAGE>")
+		strings.HasPrefix(t, "The following is an <EPHEMERAL_MESSAGE>") ||
+		strings.HasPrefix(t, "System: [")
+}
+
+func cleanOpenClawUserPreview(t string) string {
+	if m := reOpenClawDiscordBody.FindStringSubmatch(t); len(m) == 2 {
+		if body := strings.TrimSpace(m[1]); body != "" {
+			return body
+		}
+	}
+	if strings.HasPrefix(t, "Conversation info (untrusted metadata):") {
+		cleaned := strings.TrimSpace(reOpenClawMetaBlock.ReplaceAllString(t, ""))
+		if idx := strings.Index(cleaned, "\n\nUntrusted context ("); idx >= 0 {
+			cleaned = strings.TrimSpace(cleaned[:idx])
+		}
+		if cleaned != "" {
+			return cleaned
+		}
+	}
+	return t
 }
 
 func classifyParsedLastTurn(last ConversationTurn) (preview string, isAuto bool) {
@@ -143,12 +166,15 @@ func classifyParsedLastTurn(last ConversationTurn) (preview string, isAuto bool)
 		if strings.HasPrefix(t, "<CONTEXT_SUMMARY>") {
 			return "[脈絡壓縮] Context Summary", true
 		}
+		if strings.HasPrefix(t, "System: [") {
+			return "[系統通知] " + truncatePreview(t, 110), true
+		}
 		if len(last.ToolResults) > 0 {
 			return "[工具回傳] " + last.ToolResults[0].Name, true
 		}
 		return "", true
 	}
-	return truncatePreview(t, 140), false
+	return truncatePreview(cleanOpenClawUserPreview(t), 140), false
 }
 
 func countPrecedingBackslashes(s string, pos int) int {
@@ -204,11 +230,13 @@ func findPrevCommaBeforeObject(s string, openBraceIdx int) int {
 }
 
 func findTurnArrayCloseBracket(tail string) int {
+	// Check ],"tools":[ BEFORE generic top-level keys like ],"reasoning_effort":,
+	// because OpenAI payloads often have {"messages":[...],"tools":[...],"reasoning_effort":"low"}.
+	if loc := reToolsKeyAfterArray.FindStringIndex(tail); loc != nil {
+		return loc[0] // points right at ']' closing messages/contents
+	}
 	if loc := reTopKeyAfterTurnArray.FindStringIndex(tail); loc != nil {
 		return loc[0] // points right at ']'
-	}
-	if loc := reToolsKeyAfterArray.FindStringIndex(tail); loc != nil {
-		return loc[0]
 	}
 	// Check if JSON ends with "]}" (e.g. {"contents":[...]} or {"messages":[...]})
 	trimmed := strings.TrimRight(tail, " \t\r\n")
@@ -379,17 +407,38 @@ func populateSessionFingerprint(sum *LogSummary, headers map[string]string, reqB
 		}
 	}
 
-	if m := reConvID.FindStringSubmatch(reqOnly); len(m) == 2 {
-		sum.SessionKey = "conv:" + strings.ToLower(strings.TrimSpace(m[1]))
-		return
+	if idx := strings.Index(reqOnly, "Conversation ID:"); idx >= 0 {
+		winEnd := idx + 96
+		if winEnd > len(reqOnly) {
+			winEnd = len(reqOnly)
+		}
+		if m := reConvID.FindStringSubmatch(reqOnly[idx:winEnd]); len(m) == 2 {
+			sum.SessionKey = "conv:" + strings.ToLower(strings.TrimSpace(m[1]))
+			return
+		}
+	} else if strings.Contains(reqOnly, "conversation id:") || strings.Contains(reqOnly, "Conversation id:") {
+		if m := reConvID.FindStringSubmatch(reqOnly); len(m) == 2 {
+			sum.SessionKey = "conv:" + strings.ToLower(strings.TrimSpace(m[1]))
+			return
+		}
 	}
-	if m := reBrainUUID.FindStringSubmatch(bodyTrim + "\n" + reqOnly); len(m) == 2 {
-		sum.SessionKey = "conv:" + strings.ToLower(strings.TrimSpace(m[1]))
-		return
+	if strings.Contains(bodyTrim, "brain") {
+		if m := reBrainUUID.FindStringSubmatch(bodyTrim); len(m) == 2 {
+			sum.SessionKey = "conv:" + strings.ToLower(strings.TrimSpace(m[1]))
+			return
+		}
 	}
-	if m := reJSONSessionID.FindStringSubmatch(bodyTrim); len(m) == 2 {
-		sum.SessionKey = "sid:" + strings.TrimSpace(m[1])
-		return
+	if strings.Contains(reqOnly, "brain") {
+		if m := reBrainUUID.FindStringSubmatch(reqOnly); len(m) == 2 {
+			sum.SessionKey = "conv:" + strings.ToLower(strings.TrimSpace(m[1]))
+			return
+		}
+	}
+	if strings.Contains(bodyTrim, "sessionId") || strings.Contains(bodyTrim, "session_id") || strings.Contains(bodyTrim, "conversation_id") || strings.Contains(bodyTrim, "conversationId") {
+		if m := reJSONSessionID.FindStringSubmatch(bodyTrim); len(m) == 2 {
+			sum.SessionKey = "sid:" + strings.TrimSpace(m[1])
+			return
+		}
 	}
 
 	firstText := extractFirstUserTurnText(bodyTrim)
@@ -409,15 +458,28 @@ func populateSessionFingerprint(sum *LogSummary, headers map[string]string, reqB
 }
 
 func extractFirstUserTurnText(bodyHead string) string {
-	for _, rx := range []*regexp.Regexp{reFirstGemText, reFirstOAIUser, reFirstOAIUser2} {
-		if m := rx.FindStringSubmatch(bodyHead); len(m) == 2 {
-			s := m[1]
-			s = strings.ReplaceAll(s, `\u003c`, "<")
-			s = strings.ReplaceAll(s, `\u003e`, ">")
-			s = strings.ReplaceAll(s, `\n`, " ")
-			s = strings.ReplaceAll(s, `\"`, `"`)
-			return strings.TrimSpace(s)
+	unescape := func(s string) string {
+		s = strings.ReplaceAll(s, `\u003c`, "<")
+		s = strings.ReplaceAll(s, `\u003e`, ">")
+		s = strings.ReplaceAll(s, `\n`, " ")
+		s = strings.ReplaceAll(s, `\"`, `"`)
+		return strings.TrimSpace(s)
+	}
+	for _, rx := range []*regexp.Regexp{reFirstGemText, reFirstOAIUser, reFirstOAIUser2, reFirstOAIUserArr} {
+		matches := rx.FindAllStringSubmatch(bodyHead, 2)
+		if len(matches) == 0 {
+			continue
 		}
+		first := unescape(matches[0][1])
+		// OpenClaw sessions often start with a generic "/new or /reset" boilerplate user message;
+		// combine with the 2nd user turn (which carries unique Discord message_id / prompt) when available.
+		if strings.HasPrefix(first, "A new session was started via /new or /reset") && len(matches) >= 2 {
+			second := unescape(matches[1][1])
+			if second != "" {
+				return first + " | " + second
+			}
+		}
+		return first
 	}
 	return ""
 }
@@ -835,20 +897,92 @@ func BuildSessionDetail(logsDir, sessionID string) (*SessionDetail, error) {
 		cands = cands[:5000]
 	}
 
-	var allSums []LogSummary
-	for _, c := range cands {
-		if s, errS := getCachedOrExtractSummary(c.path, c.id, c.size, c.modTime); errS == nil {
-			allSums = append(allSums, s)
+	extractCandSummaries := func(list []cand) []LogSummary {
+		n := len(list)
+		if n == 0 {
+			return nil
+		}
+		extracted := make([]LogSummary, n)
+		okFlags := make([]bool, n)
+		if n <= 8 {
+			for i, c := range list {
+				if s, errS := getCachedOrExtractSummary(c.path, c.id, c.size, c.modTime); errS == nil {
+					extracted[i] = s
+					okFlags[i] = true
+				}
+			}
+		} else {
+			workers := 6
+			if workers > n {
+				workers = n
+			}
+			jobs := make(chan int, n)
+			for i := 0; i < n; i++ {
+				jobs <- i
+			}
+			close(jobs)
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for w := 0; w < workers; w++ {
+				go func() {
+					defer wg.Done()
+					for idx := range jobs {
+						c := list[idx]
+						if s, errS := getCachedOrExtractSummary(c.path, c.id, c.size, c.modTime); errS == nil {
+							extracted[idx] = s
+							okFlags[idx] = true
+						}
+					}
+				}()
+			}
+			wg.Wait()
+		}
+		out := make([]LogSummary, 0, n)
+		for i := 0; i < n; i++ {
+			if okFlags[i] {
+				out = append(out, extracted[i])
+			}
+		}
+		return out
+	}
+
+	findTargetBucket := func(list []cand) *sessionBucket {
+		sums := extractCandSummaries(list)
+		for _, b := range buildSessionBuckets(sums) {
+			if b.sessionID == sessionID {
+				return b
+			}
+		}
+		return nil
+	}
+
+	// Fast path: locate the anchor log file from sessionID and only inspect files within its time window [-1h, +6h].
+	// This avoids scanning thousands of unrelated historical logs on first click.
+	anchorID := sessionID
+	for _, pref := range []string{"task:", "rater:", "single:"} {
+		if strings.HasPrefix(anchorID, pref) {
+			anchorID = strings.TrimPrefix(anchorID, pref)
+			break
 		}
 	}
 
-	buckets := buildSessionBuckets(allSums)
 	var target *sessionBucket
-	for _, b := range buckets {
-		if b.sessionID == sessionID {
-			target = b
+	for _, c := range cands {
+		if c.id == anchorID {
+			winStart := c.modTime.Add(-1 * time.Hour)
+			winEnd := c.modTime.Add(6 * time.Hour)
+			var scoped []cand
+			for _, sc := range cands {
+				if !sc.modTime.Before(winStart) && !sc.modTime.After(winEnd) {
+					scoped = append(scoped, sc)
+				}
+			}
+			target = findTargetBucket(scoped)
 			break
 		}
+	}
+	if target == nil {
+		target = findTargetBucket(cands)
 	}
 	if target == nil {
 		return nil, errors.New("session not found: " + sessionID)
@@ -960,11 +1094,33 @@ func BuildSessionDetail(logsDir, sessionID string) (*SessionDetail, error) {
 				Thoughts:  det.ResponseThoughts,
 				ToolCalls: det.ResponseToolCalls,
 			})
+		} else {
+			runTurns = append(runTurns, ConversationTurn{
+				Role: "model",
+				Text: anchor.ResponsePreview,
+			})
+		}
+
+		// Scope timeline strictly to THIS manual prompt + its continuations; put earlier turns in PriorHistory!
+		// First try to locate the exact initial user turn matching this card's UserPreview (handles gateway restarts / collapsed history).
+		matchedStartIdx := -1
+		if runIdx == 0 && strings.TrimSpace(sessSum.UserPreview) != "" {
+			wantPrev := strings.TrimSpace(sessSum.UserPreview)
+			for i := len(runTurns) - 1; i >= 0; i-- {
+				if runTurns[i].Role != "user" || strings.TrimSpace(runTurns[i].Text) == "" {
+					continue
+				}
+				candPrev := truncatePreview(cleanOpenClawUserPreview(strings.TrimSpace(runTurns[i].Text)), 140)
+				if candPrev == wantPrev || strings.Contains(runTurns[i].Text, wantPrev) {
+					matchedStartIdx = i
+					break
+				}
+			}
 		}
 
 		var modelIdxs []int
 		for i, rt := range runTurns {
-			if rt.Role == "model" {
+			if rt.Role == "model" && (matchedStartIdx < 0 || i > matchedStartIdx) {
 				modelIdxs = append(modelIdxs, i)
 			}
 		}
@@ -978,9 +1134,10 @@ func BuildSessionDetail(logsDir, sessionID string) (*SessionDetail, error) {
 			sPos--
 		}
 
-		// Scope timeline strictly to THIS manual prompt + its continuations; put earlier turns in PriorHistory!
 		taskStartIdx := 0
-		if firstMappedModelPos > 0 {
+		if matchedStartIdx >= 0 {
+			taskStartIdx = matchedStartIdx
+		} else if firstMappedModelPos > 0 {
 			taskStartIdx = firstMappedModelPos
 			for taskStartIdx > 0 && runTurns[taskStartIdx-1].Role != "model" {
 				taskStartIdx--

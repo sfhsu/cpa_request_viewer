@@ -160,6 +160,7 @@ func handleRPCMethod(method string, reqPayload []byte) ([]byte, error) {
 		return json.Marshal(envelope{OK: true, Result: json.RawMessage(`{}`)})
 	case "management.register":
 		ensureGlobalWSHub()
+		go PrewarmLogSummaryCache(getLogsDir())
 		resp := rpcManagementRegisterResp{
 			Resources: []rpcRoute{
 				{

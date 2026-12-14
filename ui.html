@@ -3421,7 +3421,7 @@
       if (!sock) {
         wsConnecting = false;
         updateWSBadge();
-        await fetchListHTTP(true);
+        if (!hasBootLoaded) await fetchListHTTP(true);
         startFallbackPolling();
         return;
       }
@@ -3476,7 +3476,7 @@
     } catch (err) {
       wsConnecting = false;
       updateWSBadge();
-      fetchListHTTP(true);
+      if (!hasBootLoaded) fetchListHTTP(true);
       startFallbackPolling();
     }
   }
@@ -3486,9 +3486,13 @@
     if (!document.hidden) refreshVisibleRelativeTimes();
   }, 10000);
 
+  let hasBootLoaded = false;
   applyStaticI18n();
   updateModeTabCounts();
   updateWSBadge();
+  // Fire initial HTTP list fetch in parallel with WebSocket handshake so first paint never blocks on WS negotiation
+  hasBootLoaded = true;
+  fetchListHTTP(true);
   connectWebSocket();
 })();
 </script>

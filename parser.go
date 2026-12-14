@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -242,6 +243,29 @@ func addToQuotaWindow(w *QuotaWindowStats, sum LogSummary, cost float64) {
 	w.WeightedUSD += cost
 }
 
+var (
+	prewarmMu  sync.Mutex
+	prewarmDir string
+)
+
+// PrewarmLogSummaryCache warms the in-memory summary cache for the latest log files
+// in the background right after plugin registration so the first UI load is instant.
+func PrewarmLogSummaryCache(logsDir string) {
+	dir := strings.TrimSpace(logsDir)
+	if dir == "" {
+		return
+	}
+	prewarmMu.Lock()
+	if prewarmDir == dir {
+		prewarmMu.Unlock()
+		return
+	}
+	prewarmDir = dir
+	prewarmMu.Unlock()
+
+	_, _ = ListLogSummaries(dir, LogFilter{Limit: 50})
+}
+
 func ListLogSummaries(logsDir string, filter LogFilter) (*LogListResponse, error) {
 	return ListLogSummariesAt(logsDir, filter, time.Now())
 }
@@ -357,13 +381,57 @@ func ListLogSummariesAt(logsDir string, filter LogFilter, now time.Time) (*LogLi
 		truncatedByScan = true
 	}
 
+	extracted := make([]LogSummary, maxScan)
+	extractedOK := make([]bool, maxScan)
+	if maxScan <= 8 {
+		for i := 0; i < maxScan; i++ {
+			c := candidates[i]
+			if sum, errSum := getCachedOrExtractSummary(c.path, c.id, c.size, c.modTime); errSum == nil {
+				extracted[i] = sum
+				extractedOK[i] = true
+			}
+		}
+	} else {
+		workers := runtime.NumCPU()
+		if workers < 4 {
+			workers = 4
+		}
+		if workers > 8 {
+			workers = 8
+		}
+		if workers > maxScan {
+			workers = maxScan
+		}
+		jobs := make(chan int, maxScan)
+		for i := 0; i < maxScan; i++ {
+			jobs <- i
+		}
+		close(jobs)
+
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					c := candidates[idx]
+					if sum, errSum := getCachedOrExtractSummary(c.path, c.id, c.size, c.modTime); errSum == nil {
+						extracted[idx] = sum
+						extractedOK[idx] = true
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
 	searchLower := strings.ToLower(strings.TrimSpace(filter.Search))
 	for i := 0; i < maxScan; i++ {
-		c := candidates[i]
-		sum, errSum := getCachedOrExtractSummary(c.path, c.id, c.size, c.modTime)
-		if errSum != nil {
+		if !extractedOK[i] {
 			continue
 		}
+		c := candidates[i]
+		sum := extracted[i]
 		allSummaries = append(allSummaries, sum)
 		if sum.APIKey != "" {
 			keySet[sum.APIKey] = struct{}{}
@@ -506,8 +574,8 @@ func extractLogSummaryFast(path, id string, size int64, modTime time.Time) (LogS
 		IsError:   strings.HasPrefix(id, "error-"),
 	}
 
-	// Read head (up to 32 KB)
-	headBuf := make([]byte, 32*1024)
+	// Read head (up to 64 KB so long OpenClaw/agent system prompts don't clip the first user turn)
+	headBuf := make([]byte, 64*1024)
 	nHead, _ := f.Read(headBuf)
 	headStr := string(headBuf[:nHead])
 
@@ -551,7 +619,15 @@ func extractLogSummaryFast(path, id string, size int64, modTime time.Time) (LogS
 		tailStr := string(tailBuf)
 
 		// Also locate === API REQUEST 1 === to capture Auth label & end of REQUEST BODY (where latest USER_REQUEST lives!)
-		midStr := findAroundAPIRequest(f, size)
+		hintOffset := int64(-1)
+		if clStr := strings.TrimSpace(headers["content-length"]); clStr != "" {
+			if cl, errCL := strconv.ParseInt(clStr, 10, 64); errCL == nil && cl > 0 {
+				if bodyIdx := strings.Index(headStr, "=== REQUEST BODY ==="); bodyIdx >= 0 {
+					hintOffset = int64(bodyIdx) + int64(len("=== REQUEST BODY ===\n")) + cl
+				}
+			}
+		}
+		midStr := findAroundAPIRequest(f, size, hintOffset)
 		reqSearchArea := headStr + "\n" + midStr
 		populateSummaryFromContent(&sum, reqSearchArea, tailStr)
 		populateSessionFingerprint(&sum, headers, reqBodyHead, reqSearchArea)
@@ -563,10 +639,44 @@ func extractLogSummaryFast(path, id string, size int64, modTime time.Time) (LogS
 	return sum, nil
 }
 
-func findAroundAPIRequest(f *os.File, size int64) string {
-	// In large CLIProxyAPI logs, REQUEST BODY is ~45-50% of the file and API REQUEST 1 starts right after it.
-	// Scan in 256 KB chunks to find "=== API REQUEST" marker quickly, then grab 24 KB before + 2 KB after it.
+func findAroundAPIRequest(f *os.File, size int64, hintOffset int64) string {
+	// In large CLIProxyAPI logs, REQUEST BODY is followed immediately by === API REQUEST 1 ===.
+	// Fast path: jump directly to Content-Length hint offset to avoid linearly scanning megabytes of request body.
 	marker := []byte("=== API REQUEST")
+	readWindow := func(absPos int64) string {
+		start := absPos - 192*1024
+		if start < 0 {
+			start = 0
+		}
+		end := absPos + 2048
+		if end > size {
+			end = size
+		}
+		win := make([]byte, end-start)
+		nw, _ := f.ReadAt(win, start)
+		return string(win[:nw])
+	}
+
+	if hintOffset > 0 && hintOffset < size {
+		probeStart := hintOffset - 16*1024
+		if probeStart < 0 {
+			probeStart = 0
+		}
+		probeLen := int64(64 * 1024)
+		if probeStart+probeLen > size {
+			probeLen = size - probeStart
+		}
+		if probeLen > int64(len(marker)) {
+			probeBuf := make([]byte, probeLen)
+			if np, _ := f.ReadAt(probeBuf, probeStart); np > 0 {
+				if idx := bytes.Index(probeBuf[:np], marker); idx >= 0 {
+					return readWindow(probeStart + int64(idx))
+				}
+			}
+		}
+	}
+
+	// Fallback: scan in 256 KB chunks if Content-Length was absent or differed from raw body bytes.
 	chunkSize := int64(256 * 1024)
 	var offset int64
 	buf := make([]byte, chunkSize+int64(len(marker)))
@@ -576,18 +686,7 @@ func findAroundAPIRequest(f *os.File, size int64) string {
 			break
 		}
 		if idx := bytes.Index(buf[:n], marker); idx >= 0 {
-			absPos := offset + int64(idx)
-			start := absPos - 192*1024
-			if start < 0 {
-				start = 0
-			}
-			end := absPos + 2048
-			if end > size {
-				end = size
-			}
-			win := make([]byte, end-start)
-			nw, _ := f.ReadAt(win, start)
-			return string(win[:nw])
+			return readWindow(offset + int64(idx))
 		}
 		if err != nil {
 			break
@@ -678,15 +777,11 @@ func findLatestAPITimestamp(s string) time.Time {
 }
 
 func extractQuickUserPreview(s string) string {
-	// Unescape common JSON unicode angle brackets first for tag matching
-	normalized := strings.ReplaceAll(s, `\u003c`, "<")
-	normalized = strings.ReplaceAll(normalized, `\u003e`, ">")
-	matches := reUserReqTag.FindAllStringSubmatch(normalized, -1)
-	if len(matches) > 0 {
-		last := matches[len(matches)-1][1]
-		last = strings.ReplaceAll(last, `\n`, " ")
-		last = strings.ReplaceAll(last, `\"`, `"`)
-		return truncatePreview(last, 120)
+	// Fast path: locate the last <USER_REQUEST> tag directly via strings.LastIndex (avoids copying & regex-scanning 256KB)
+	if tagVal := findLastUserRequestTag(s); tagVal != "" {
+		tagVal = strings.ReplaceAll(tagVal, `\n`, " ")
+		tagVal = strings.ReplaceAll(tagVal, `\"`, `"`)
+		return truncatePreview(tagVal, 120)
 	}
 	// Try simple JSON "content" or "text" near end of REQUEST BODY
 	reqBody := extractBetween(s, "=== REQUEST BODY ===", "=== API REQUEST")
@@ -709,6 +804,46 @@ func extractQuickUserPreview(s string) string {
 		}
 	}
 	return ""
+}
+
+func findLastUserRequestTag(s string) string {
+	const (
+		openRaw  = "<USER_REQUEST>"
+		closeRaw = "</USER_REQUEST>"
+		openEsc  = `\u003cUSER_REQUEST\u003e`
+		closeEsc = `\u003c/USER_REQUEST\u003e`
+	)
+	idxRaw := strings.LastIndex(s, openRaw)
+	idxEsc := strings.LastIndex(s, openEsc)
+	if idxRaw < 0 && idxEsc < 0 {
+		return ""
+	}
+	var start int
+	var closeTag string
+	if idxEsc > idxRaw {
+		start = idxEsc + len(openEsc)
+		closeTag = closeEsc
+	} else {
+		start = idxRaw + len(openRaw)
+		closeTag = closeRaw
+	}
+	rest := s[start:]
+	if len(rest) > 4096 {
+		rest = rest[:4096]
+	}
+	end := strings.Index(rest, closeTag)
+	if end < 0 {
+		// Fallback in case open/close mixed escaping
+		if closeTag == closeEsc {
+			end = strings.Index(rest, closeRaw)
+		} else {
+			end = strings.Index(rest, closeEsc)
+		}
+	}
+	if end <= 0 {
+		return ""
+	}
+	return rest[:end]
 }
 
 func ParseLogDetail(logsDir, id string) (*LogDetail, error) {
