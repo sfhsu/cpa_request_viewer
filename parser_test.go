@@ -312,3 +312,46 @@ func TestRealLogsDirectoryIfPresent(t *testing.T) {
 		len(detail.ResponseText), len(detail.ResponseThoughts), len(detail.DeclaredTools))
 }
 
+func TestAuthLabelIgnoresBodyLabelSubstrings(t *testing.T) {
+	dir := t.TempDir()
+	logID := "v1beta-models-gemini-4-neon-2026-12-16T112542-deadbeef"
+	content := `=== REQUEST INFO ===
+URL: /v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse
+Method: POST
+Timestamp: 2026-12-16T11:25:42+08:00
+
+=== HEADERS ===
+X-Goog-Api-Key: sk-test1234567890abcd
+
+=== REQUEST BODY ===
+{"contents":[{"role":"user","parts":[{"text":"#!/bin/bash\nlocal src_label=\"$2\"\necho label=fake_inside_body\n"}]}]}
+
+=== API REQUEST 1 ===
+Timestamp: 2026-12-16T11:25:42+08:00
+Upstream URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse
+Auth: provider=antigravity, auth_id=antigravity-demo@example.com.json, label=demo@example.com, type=oauth
+
+=== RESPONSE ===
+Status: 200
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]}}],"modelVersion":"gemini-4-neon"}
+`
+	if err := os.WriteFile(filepath.Join(dir, logID+".log"), []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := ListLogSummaries(dir, LogFilter{Limit: 10})
+	if err != nil {
+		t.Fatalf("ListLogSummaries failed: %v", err)
+	}
+	if len(res.Items) != 1 {
+		t.Fatalf("expected 1 item, got %d", len(res.Items))
+	}
+	it := res.Items[0]
+	if it.AccountLabel != "demo@example.com" {
+		t.Fatalf("AccountLabel = %q, want %q", it.AccountLabel, "demo@example.com")
+	}
+	if it.AuthProvider != "antigravity" || it.AuthType != "oauth" {
+		t.Fatalf("AuthProvider=%q AuthType=%q, want antigravity/oauth", it.AuthProvider, it.AuthType)
+	}
+}
+
+

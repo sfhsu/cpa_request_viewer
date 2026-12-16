@@ -143,9 +143,9 @@ var (
 	reJSONModel      = regexp.MustCompile(`"model"\s*:\s*"([^"]+)"`)
 	reThinkingLevel  = regexp.MustCompile(`"thinkingLevel"\s*:\s*"([^"]+)"`)
 	reModelVersion   = regexp.MustCompile(`"modelVersion"\s*:\s*"([^"]+)"`)
-	reAuthLabel      = regexp.MustCompile(`label=([^,\r\n]+)`)
-	reAuthProvider   = regexp.MustCompile(`Auth:[^\r\n]*?provider=([^,\r\n]+)`)
-	reAuthType       = regexp.MustCompile(`Auth:[^\r\n]*?type=([^,\r\n\s]+)`)
+	reAuthLabel      = regexp.MustCompile(`(?m)^Auth:[^\r\n]*?\blabel=([^,\r\n]+)`)
+	reAuthProvider   = regexp.MustCompile(`(?m)^Auth:[^\r\n]*?\bprovider=([^,\r\n]+)`)
+	reAuthType       = regexp.MustCompile(`(?m)^Auth:[^\r\n]*?\btype=([^,\r\n\s]+)`)
 	reFilenameDate   = regexp.MustCompile(`(\d{4}-\d{2}-\d{2})T`)
 )
 
