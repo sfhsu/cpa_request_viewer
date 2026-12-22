@@ -607,7 +607,7 @@ func extractLogSummaryFast(path, id string, size int64, modTime time.Time) (LogS
 	if len(fullBytes) > 0 {
 		fullStr := string(fullBytes)
 		populateSummaryFromContent(&sum, fullStr, fullStr)
-		populateSessionFingerprint(&sum, headers, reqBodyHead, fullStr)
+		populateSessionFingerprint(&sum, headers, reqBodyHead, fullStr, fullStr)
 	} else {
 		// Read tail for RESPONSE, status, usage, modelVersion, response preview.
 		// If === RESPONSE === is pushed past the last 64 KB (common in OpenAI Responses API where
@@ -624,9 +624,14 @@ func extractLogSummaryFast(path, id string, size int64, modTime time.Time) (LogS
 			}
 		}
 		midStr := findAroundAPIRequest(f, size, hintOffset)
-		reqSearchArea := headStr + "\n" + midStr
+		extraMeta := ""
+		if (sum.Model == "" || !strings.Contains(headStr, "prompt_cache_key")) &&
+			strings.Contains(headStr, `"instructions"`) && size > 64*1024 {
+			extraMeta = readAfterInstructionsWindow(f, size)
+		}
+		reqSearchArea := headStr + "\n" + extraMeta + "\n" + midStr
 		populateSummaryFromContent(&sum, reqSearchArea, tailStr)
-		populateSessionFingerprint(&sum, headers, reqBodyHead, reqSearchArea)
+		populateSessionFingerprint(&sum, headers, reqBodyHead, reqSearchArea, tailStr)
 	}
 
 	if sum.Status >= 400 {
@@ -635,11 +640,64 @@ func extractLogSummaryFast(path, id string, size int64, modTime time.Time) (LogS
 	return sum, nil
 }
 
+// findLastSectionHeaderBytes finds the last occurrence of a standalone section header line
+// (e.g. "=== RESPONSE ===") anchored at byte 0 or immediately after '\n', followed by '\r', '\n', or EOF.
+func findLastSectionHeaderBytes(data []byte, marker []byte) int {
+	mLen := len(marker)
+	if mLen == 0 || len(data) < mLen {
+		return -1
+	}
+	end := len(data)
+	for end >= mLen {
+		idx := bytes.LastIndex(data[:end], marker)
+		if idx < 0 {
+			return -1
+		}
+		atLineStart := idx == 0 || data[idx-1] == '\n'
+		afterPos := idx + mLen
+		atLineEnd := afterPos == len(data) || data[afterPos] == '\n' || data[afterPos] == '\r'
+		if atLineStart && atLineEnd {
+			return idx
+		}
+		end = idx
+	}
+	return -1
+}
+
+// findFirstSectionPrefixBytes finds the first occurrence of a line-start section prefix
+// (e.g. "=== API REQUEST" or "=== RESPONSE ===") anchored at byte 0 or immediately after '\n'.
+func findFirstSectionPrefixBytes(data []byte, prefix []byte) int {
+	pLen := len(prefix)
+	if pLen == 0 || len(data) < pLen {
+		return -1
+	}
+	start := 0
+	for start+pLen <= len(data) {
+		rel := bytes.Index(data[start:], prefix)
+		if rel < 0 {
+			return -1
+		}
+		idx := start + rel
+		if idx == 0 || data[idx-1] == '\n' {
+			return idx
+		}
+		start = idx + 1
+	}
+	return -1
+}
+
+func findLastSectionHeader(s string, marker string) int {
+	return findLastSectionHeaderBytes([]byte(s), []byte(marker))
+}
+
 func readResponseTailSection(f *os.File, size int64) string {
 	const (
-		initialTail = int64(64 * 1024)
-		maxTailRead = int64(1024 * 1024) // 1 MB cap to keep fast-scan bounded
-		stepChunk   = int64(128 * 1024)
+		initialTail    = int64(64 * 1024)
+		maxDirectRead  = int64(1024 * 1024)      // read full RESPONSE section directly if <= 1 MB
+		maxScanBack    = int64(16 * 1024 * 1024) // scan up to 16 MB back for long SSE streams
+		stepChunk      = int64(256 * 1024)
+		headSliceBytes = int64(8 * 1024)
+		tailSliceBytes = int64(512 * 1024)
 	)
 	marker := []byte("=== RESPONSE ===")
 
@@ -649,20 +707,20 @@ func readResponseTailSection(f *os.File, size int64) string {
 	}
 	tailBuf := make([]byte, tailSize)
 	nt, _ := f.ReadAt(tailBuf, size-tailSize)
-	if bytes.Contains(tailBuf[:nt], marker) || size <= initialTail {
+	if findLastSectionHeaderBytes(tailBuf[:nt], marker) >= 0 || size <= initialTail {
 		return string(tailBuf[:nt])
 	}
 
-	// Scan backwards in 128 KB chunks (up to 1 MB from EOF) to locate === RESPONSE ===
-	minPos := size - maxTailRead
+	// Scan backwards in 256 KB chunks (up to 16 MB from EOF) to locate anchored === RESPONSE ===
+	minPos := size - maxScanBack
 	if minPos < 0 {
 		minPos = 0
 	}
-	searchEnd := size - tailSize + int64(len(marker))
+	searchEnd := size - tailSize + int64(len(marker)) + 4
 	if searchEnd > size {
 		searchEnd = size
 	}
-	buf := make([]byte, stepChunk+int64(len(marker)))
+	buf := make([]byte, stepChunk+int64(len(marker))+4)
 	for searchEnd > minPos {
 		readStart := searchEnd - stepChunk
 		if readStart < minPos {
@@ -673,34 +731,96 @@ func readResponseTailSection(f *os.File, size int64) string {
 		if n <= 0 {
 			break
 		}
-		if idx := bytes.LastIndex(buf[:n], marker); idx >= 0 {
+		if idx := findLastSectionHeaderBytes(buf[:n], marker); idx >= 0 {
 			respStart := readStart + int64(idx)
 			// Include up to 2 KB before === RESPONSE === so API RESPONSE Timestamp is also captured
 			winStart := respStart - 2048
 			if winStart < 0 {
 				winStart = 0
 			}
-			winLen := size - winStart
-			if winLen > maxTailRead {
-				winLen = maxTailRead
+			totalLen := size - winStart
+			if totalLen <= maxDirectRead {
+				fullTail := make([]byte, totalLen)
+				nf, _ := f.ReadAt(fullTail, winStart)
+				return string(fullTail[:nf])
 			}
-			fullTail := make([]byte, winLen)
-			nf, _ := f.ReadAt(fullTail, winStart)
-			return string(fullTail[:nf])
+			// Large RESPONSE (> 1 MB, e.g. 1.7 MB reasoning SSE): stitch header window + last 512 KB (contains full response.completed)
+			hdrBuf := make([]byte, headSliceBytes)
+			nh, _ := f.ReadAt(hdrBuf, winStart)
+			endStart := size - tailSliceBytes
+			if endStart < winStart+int64(nh) {
+				endStart = winStart + int64(nh)
+			}
+			endBuf := make([]byte, size-endStart)
+			ne, _ := f.ReadAt(endBuf, endStart)
+			return string(hdrBuf[:nh]) + "\n" + string(endBuf[:ne])
 		}
 		if readStart == minPos {
 			break
 		}
-		searchEnd = readStart + int64(len(marker))
+		searchEnd = readStart + int64(len(marker)) + 4
 	}
 
 	return string(tailBuf[:nt])
 }
 
+// readAfterInstructionsWindow scans forward past a >64 KB "instructions" field to capture
+// top-level metadata keys like "model" and "prompt_cache_key" that sit in the 64 KB..midStr blind spot.
+func readAfterInstructionsWindow(f *os.File, size int64) string {
+	const (
+		startOff  = int64(64 * 1024)
+		maxScan   = int64(512 * 1024)
+		chunkSize = int64(64 * 1024)
+	)
+	if size <= startOff {
+		return ""
+	}
+	limit := startOff + maxScan
+	if limit > size {
+		limit = size
+	}
+	modelMarker := []byte(`"model"`)
+	cacheMarker := []byte(`"prompt_cache_key"`)
+	buf := make([]byte, chunkSize+32)
+	for off := startOff; off < limit; off += chunkSize {
+		n, _ := f.ReadAt(buf, off)
+		if n <= 0 {
+			break
+		}
+		hit := bytes.Index(buf[:n], modelMarker)
+		if hit < 0 {
+			hit = bytes.Index(buf[:n], cacheMarker)
+		}
+		if hit >= 0 {
+			winStart := off + int64(hit) - 512
+			if winStart < startOff {
+				winStart = startOff
+			}
+			winLen := int64(16 * 1024)
+			if winStart+winLen > size {
+				winLen = size - winStart
+			}
+			win := make([]byte, winLen)
+			nw, _ := f.ReadAt(win, winStart)
+			return string(win[:nw])
+		}
+	}
+	return ""
+}
+
 func findAroundAPIRequest(f *os.File, size int64, hintOffset int64) string {
-	// In large CLIProxyAPI logs, REQUEST BODY is followed immediately by === API REQUEST 1 ===.
+	// In large CLIProxyAPI logs, REQUEST BODY is followed by === API REQUEST 1 === (or directly === RESPONSE === for plugin-handled routes).
 	// Fast path: jump directly to Content-Length hint offset to avoid linearly scanning megabytes of request body.
-	marker := []byte("=== API REQUEST")
+	apiMarker := []byte("=== API REQUEST")
+	respMarker := []byte("=== RESPONSE ===")
+	findEarliestSection := func(b []byte) int {
+		i1 := findFirstSectionPrefixBytes(b, apiMarker)
+		i2 := findFirstSectionPrefixBytes(b, respMarker)
+		if i1 >= 0 && (i2 < 0 || i1 < i2) {
+			return i1
+		}
+		return i2
+	}
 	readWindow := func(absPos int64) string {
 		start := absPos - 192*1024
 		if start < 0 {
@@ -724,10 +844,10 @@ func findAroundAPIRequest(f *os.File, size int64, hintOffset int64) string {
 		if probeStart+probeLen > size {
 			probeLen = size - probeStart
 		}
-		if probeLen > int64(len(marker)) {
+		if probeLen > int64(len(respMarker)) {
 			probeBuf := make([]byte, probeLen)
 			if np, _ := f.ReadAt(probeBuf, probeStart); np > 0 {
-				if idx := bytes.Index(probeBuf[:np], marker); idx >= 0 {
+				if idx := findEarliestSection(probeBuf[:np]); idx >= 0 {
 					return readWindow(probeStart + int64(idx))
 				}
 			}
@@ -737,13 +857,13 @@ func findAroundAPIRequest(f *os.File, size int64, hintOffset int64) string {
 	// Fallback: scan in 256 KB chunks if Content-Length was absent or differed from raw body bytes.
 	chunkSize := int64(256 * 1024)
 	var offset int64
-	buf := make([]byte, chunkSize+int64(len(marker)))
+	buf := make([]byte, chunkSize+int64(len(respMarker))+4)
 	for offset < size {
 		n, err := f.ReadAt(buf, offset)
 		if n <= 0 {
 			break
 		}
-		if idx := bytes.Index(buf[:n], marker); idx >= 0 {
+		if idx := findEarliestSection(buf[:n]); idx >= 0 {
 			return readWindow(offset + int64(idx))
 		}
 		if err != nil {
@@ -779,9 +899,11 @@ func populateSummaryFromContent(sum *LogSummary, reqSearchArea string, tailArea 
 	// Extract latest user preview from reqSearchArea
 	sum.UserPreview = extractQuickUserPreview(reqSearchArea)
 
-	// Extract status, duration, usage, servedModel, response preview from tailArea
-	respIdx := strings.LastIndex(tailArea, "=== RESPONSE ===")
-	respSection := tailArea
+	// Extract status, duration, usage, servedModel, response preview from tailArea.
+	// Require a real line-anchored === RESPONSE === header so mid-write stubs (only REQUEST INFO/HEADERS)
+	// or literal "=== RESPONSE ===" text inside JSON strings never leak headers into ResponsePreview.
+	respIdx := findLastSectionHeader(tailArea, "=== RESPONSE ===")
+	respSection := ""
 	if respIdx >= 0 {
 		respSection = tailArea[respIdx:]
 	}

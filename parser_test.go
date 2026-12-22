@@ -543,5 +543,121 @@ Content-Type: application/json
 	}
 }
 
+func TestResponsesAPI_EdgeCases_V126(t *testing.T) {
+	dir := t.TempDir()
+
+	// Edge Case 1: Mid-write partial stub (no === RESPONSE === yet) must NOT leak === HEADERS === into ResponsePreview
+	partialStub := `=== REQUEST INFO ===
+URL: /v1/responses
+Method: POST
+Timestamp: 2026-12-22T11:00:00+08:00
+
+=== HEADERS ===
+Content-Length: 1340000
+Connection: keep-alive
+Authorization: Bearer sk-part1234567890abcd
+`
+	if err := os.WriteFile(filepath.Join(dir, "v1-responses-2026-12-22T110000-part1111.log"), []byte(partialStub), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Edge Case 2 + 3 + 4 + 5 combined:
+	// - "include":["reasoning.encrypted_content"],"instructions":"..." (>70KB)
+	// - "input":[...] (>210KB, creating 64KB..midStr blind spot for model & prompt_cache_key)
+	// - NO === API REQUEST 1 === (plugin-handled route)
+	// - === RESPONSE === > 1.3 MB before EOF with literal "=== RESPONSE ===" inside assistant output
+	bigInst := strings.Repeat("Guideline line for agent. ", 2800) // ~72 KB
+	bigHistPad := strings.Repeat("historical_context_data_", 9000) // ~216 KB (>192 KB midStr window)
+	reqBody := `{"include":["reasoning.encrypted_content"],"instructions":"` + bigInst + `","model":"gpt-5.3-codex","prompt_cache_key":"blindspot-key-99","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"` + bigHistPad + `"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"Explain how === RESPONSE === headers work"}]}]}`
+
+	// Build a >1.3 MB SSE stream with intermediate deltas + literal "=== RESPONSE ===" inside final text
+	var sseBuf strings.Builder
+	deltaLine := "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"" + strings.Repeat("x", 1000) + "\"}\n\n"
+	for i := 0; i < 1250; i++ { // ~1.35 MB of SSE deltas
+		sseBuf.WriteString(deltaLine)
+	}
+	bigCompleted := `{"type":"response.completed","response":{"id":"resp_big","model":"gpt-5.3-codex","instructions":"` + strings.Repeat("p", 100000) + `","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"In CLIProxyAPI logs, === RESPONSE === marks the response section."}]}],"usage":{"input_tokens":50000,"output_tokens":4200,"output_tokens_details":{"reasoning_tokens":800},"total_tokens":54200}}}`
+
+	bigLog := "=== REQUEST INFO ===\nURL: /v1/responses\nMethod: POST\nTimestamp: 2026-12-22T11:05:00+08:00\n\n" +
+		"=== HEADERS ===\nAuthorization: Bearer sk-resp1234567890abcd\nContent-Length: " + strconv.Itoa(len(reqBody)) + "\n\n" +
+		"=== REQUEST BODY ===\n" + reqBody + "\n\n" +
+		"=== RESPONSE ===\nStatus: 200\nContent-Type: text/event-stream\n\n" +
+		sseBuf.String() +
+		"event: response.completed\ndata: " + bigCompleted + "\n"
+
+	bigID := "v1-responses-2026-12-22T110500-huge2222"
+	if err := os.WriteFile(filepath.Join(dir, bigID+".log"), []byte(bigLog), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second manual prompt in the same prompt_cache_key session -> must split into its OWN task card (not collapse!)
+	reqBody2 := `{"include":["reasoning.encrypted_content"],"instructions":"` + bigInst + `","model":"gpt-5.3-codex","prompt_cache_key":"blindspot-key-99","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"First prompt"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"First reply"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"Second manual question"}]}]}`
+	log2 := "=== REQUEST INFO ===\nURL: /v1/responses\nMethod: POST\nTimestamp: 2026-12-22T11:06:00+08:00\n\n" +
+		"=== HEADERS ===\nAuthorization: Bearer sk-resp1234567890abcd\nContent-Length: " + strconv.Itoa(len(reqBody2)) + "\n\n" +
+		"=== REQUEST BODY ===\n" + reqBody2 + "\n\n" +
+		"=== RESPONSE ===\nStatus: 200\nContent-Type: text/event-stream\n\n" +
+		"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Second answer\"}\n\n" +
+		"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"model\":\"gpt-5.3-codex\",\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"total_tokens\":120}}}\n"
+	id2 := "v1-responses-2026-12-22T110600-next3333"
+	if err := os.WriteFile(filepath.Join(dir, id2+".log"), []byte(log2), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := ListLogSummaries(dir, LogFilter{Limit: 10})
+	if err != nil {
+		t.Fatalf("ListLogSummaries failed: %v", err)
+	}
+	byID := make(map[string]LogSummary)
+	for _, it := range res.Items {
+		byID[it.ID] = it
+	}
+
+	// Check 1: partial stub must NOT leak === HEADERS ===
+	part := byID["v1-responses-2026-12-22T110000-part1111"]
+	if strings.Contains(part.ResponsePreview, "=== HEADERS ===") || strings.Contains(part.ResponsePreview, "Content-Length") {
+		t.Errorf("partial stub leaked headers into ResponsePreview: %q", part.ResponsePreview)
+	}
+
+	// Check 2, 3, 4, 5: huge >1.3MB RESPONSE + >70KB instructions + >216KB input + no API REQUEST + literal === RESPONSE === in text
+	big := byID[bigID]
+	if big.Model != "gpt-5.3-codex" {
+		t.Errorf("big.Model = %q, want gpt-5.3-codex", big.Model)
+	}
+	if big.Status != 200 || big.IsError {
+		t.Errorf("big.Status=%d IsError=%v, want 200/false", big.Status, big.IsError)
+	}
+	if big.SessionKey != "sid:blindspot-key-99" {
+		t.Errorf("big.SessionKey = %q, want sid:blindspot-key-99", big.SessionKey)
+	}
+	if big.Usage.CompletionTokens != 4200 || big.Usage.ThoughtTokens != 800 {
+		t.Errorf("big.Usage = %+v, want completion=4200 thought=800", big.Usage)
+	}
+	if big.IsAutoStep {
+		t.Errorf("big.IsAutoStep = true, want false (manual user prompt)")
+	}
+	if !strings.Contains(big.UserPreview, "Explain how === RESPONSE === headers work") {
+		t.Errorf("big.UserPreview = %q, want actual user prompt", big.UserPreview)
+	}
+
+	// Check 2b: second manual prompt must split into its own task card (not collapsed into bigID)
+	s2 := byID[id2]
+	if s2.IsAutoStep || !strings.Contains(s2.UserPreview, "Second manual question") {
+		t.Errorf("second manual prompt misclassified: isAuto=%v preview=%q", s2.IsAutoStep, s2.UserPreview)
+	}
+	foundBigSess, foundS2Sess := false, false
+	for _, s := range res.Sessions {
+		if s.SessionID == "task:"+bigID {
+			foundBigSess = true
+		}
+		if s.SessionID == "task:"+id2 {
+			foundS2Sess = true
+		}
+	}
+	if !foundBigSess || !foundS2Sess {
+		t.Fatalf("expected two distinct manual task cards (%v, %v), got sessions=%+v", foundBigSess, foundS2Sess, res.Sessions)
+	}
+}
+
+
 
 

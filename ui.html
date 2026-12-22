@@ -2371,8 +2371,29 @@
     rawTotalCount = msg.total ?? currentItems.length;
 
     if (msg.session && msg.session.sessionId) {
-      const otherSess = currentSessions.filter(s => s.sessionId !== msg.session.sessionId);
+      const incomingLogIds = new Set(Array.isArray(msg.session.logIds) ? msg.session.logIds : [item.id]);
+      const prunedSessionIds = new Set();
+      const otherSess = currentSessions.filter(s => {
+        if (s.sessionId === msg.session.sessionId) return false;
+        const overlaps = Array.isArray(s.logIds) && s.logIds.some(lid => incomingLogIds.has(lid));
+        if (overlaps) {
+          prunedSessionIds.add(s.sessionId);
+          return false;
+        }
+        return true;
+      });
       currentSessions = [msg.session, ...otherSess].slice(0, pageLimit);
+      // Remove any stale temporary DOM card absorbed into the merged session
+      if (prunedSessionIds.size > 0) {
+        reqListEl.querySelectorAll('.req-item[data-session-id]').forEach(el => {
+          if (prunedSessionIds.has(el.dataset.sessionId)) {
+            const slot = el.closest('.req-slot');
+            const grp = slot?.closest('details.day-group');
+            slot?.remove();
+            if (grp && !grp.querySelector('.req-item')) grp.remove();
+          }
+        });
+      }
     }
     sessionTotalCount = msg.sessionTotal ?? currentSessions.length;
     if (typeof msg.hasMore === 'boolean') hasMoreLogs = msg.hasMore;
@@ -3038,6 +3059,9 @@
       document.getElementById('loadAllTurnsBtn')?.addEventListener('click', () => prependOlderSlice(renderedStartIdx));
     } catch (err) {
       detailPaneEl.innerHTML = `<div class="empty-state" style="color:var(--err)">${escapeHTML(t('loadFail') + err.message)}</div>`;
+      if (String(err?.message || '').toLowerCase().includes('session not found')) {
+        syncList(false);
+      }
     } finally {
       dismissBootMask();
     }

@@ -109,9 +109,14 @@ func shortSHA1Hex(s string) string {
 }
 
 func sliceBeforeResponseMarkers(s string) string {
-	for _, marker := range []string{"\n=== API REQUEST", "\n=== API RESPONSE", "\n=== RESPONSE ===", "=== API REQUEST", "=== API RESPONSE", "=== RESPONSE ==="} {
+	for _, marker := range []string{"\n=== API REQUEST", "\n=== API RESPONSE", "\n=== RESPONSE ==="} {
 		if idx := strings.Index(s, marker); idx >= 0 {
 			s = s[:idx]
+		}
+	}
+	for _, prefix := range []string{"=== API REQUEST", "=== API RESPONSE", "=== RESPONSE ==="} {
+		if strings.HasPrefix(s, prefix) {
+			return ""
 		}
 	}
 	return s
@@ -151,26 +156,26 @@ func cleanOpenClawUserPreview(t string) string {
 func classifyParsedLastTurn(last ConversationTurn) (preview string, isAuto bool) {
 	if last.Role != "user" {
 		if len(last.ToolResults) > 0 {
-			return "[工具回傳] " + last.ToolResults[0].Name, true
+			return "[Tool Output] " + last.ToolResults[0].Name, true
 		}
 		return "", true
 	}
 	t := strings.TrimSpace(last.Text)
 	if isSystemInjectedText(t) {
 		if m := reSysMsgInner.FindStringSubmatch(t); len(m) == 2 {
-			return "[系統轉發] " + truncatePreview(m[1], 110), true
+			return "[System] " + truncatePreview(m[1], 110), true
 		}
 		if strings.Contains(t, "<SYSTEM_MESSAGE>") {
-			return "[系統轉發] System Message", true
+			return "[System] System Message", true
 		}
 		if strings.HasPrefix(t, "<CONTEXT_SUMMARY>") {
-			return "[脈絡壓縮] Context Summary", true
+			return "[Context Summary]", true
 		}
 		if strings.HasPrefix(t, "System: [") {
-			return "[系統通知] " + truncatePreview(t, 110), true
+			return "[System] " + truncatePreview(t, 110), true
 		}
 		if len(last.ToolResults) > 0 {
-			return "[工具回傳] " + last.ToolResults[0].Name, true
+			return "[Tool Output] " + last.ToolResults[0].Name, true
 		}
 		return "", true
 	}
@@ -229,16 +234,33 @@ func findPrevCommaBeforeObject(s string, openBraceIdx int) int {
 	return -1
 }
 
-func findTurnArrayCloseBracket(tail string) int {
-	// Pick the earliest match between ],"tools":[ and generic top-level keys (e.g. ],"model":, ],"reasoning_effort":)
-	// so we always land on the closing ']' of messages/contents/input rather than a later array like tools[].
-	best := -1
-	if loc := reToolsKeyAfterArray.FindStringIndex(tail); loc != nil {
-		best = loc[0]
+func isObjectArrayCloseBracket(tail string, bracketPos int) bool {
+	// A turn array (messages/contents/input) always contains JSON objects [{...}],
+	// so the non-whitespace byte immediately before ']' must be '}' (never '"' from string arrays like "include":["..."]).
+	for j := bracketPos - 1; j >= 0; j-- {
+		ch := tail[j]
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			continue
+		}
+		return ch == '}'
 	}
-	if loc := reTopKeyAfterTurnArray.FindStringIndex(tail); loc != nil {
-		if best < 0 || loc[0] < best {
-			best = loc[0]
+	return false
+}
+
+func findTurnArrayCloseBracket(tail string) int {
+	// Scan ALL matches of ],"tools":[ and generic top-level keys (e.g. ],"model":, ],"instructions":),
+	// accepting ONLY matches where ']' closes an array of objects (preceded by '}').
+	// This prevents matching string arrays such as {"include":["reasoning.encrypted_content"],"instructions":"..."}.
+	best := -1
+	for _, rx := range []*regexp.Regexp{reToolsKeyAfterArray, reTopKeyAfterTurnArray} {
+		for _, loc := range rx.FindAllStringIndex(tail, -1) {
+			pos := loc[0]
+			if !isObjectArrayCloseBracket(tail, pos) {
+				continue
+			}
+			if best < 0 || pos < best {
+				best = pos
+			}
 		}
 	}
 	if best >= 0 {
@@ -249,7 +271,10 @@ func findTurnArrayCloseBracket(tail string) int {
 	if strings.HasSuffix(trimmed, "}") {
 		withoutBrace := strings.TrimRight(trimmed[:len(trimmed)-1], " \t\r\n")
 		if strings.HasSuffix(withoutBrace, "]") {
-			return len(withoutBrace) - 1
+			pos := len(withoutBrace) - 1
+			if isObjectArrayCloseBracket(withoutBrace, pos) {
+				return pos
+			}
 		}
 	}
 	return -1
@@ -374,12 +399,12 @@ func extractLastTurnAnalysis(reqOnly string) (preview string, isAuto bool, ok bo
 			last := strings.ReplaceAll(strings.ReplaceAll(matches[len(matches)-1][1], `\n`, " "), `\"`, `"`)
 			return truncatePreview(last, 140), false, true
 		}
-		return "[大型工具回傳]", true, true
+		return "[Large Tool Output]", true, true
 	}
 	return "", false, false
 }
 
-func populateSessionFingerprint(sum *LogSummary, headers map[string]string, reqBodyHead string, reqSearchArea string) {
+func populateSessionFingerprint(sum *LogSummary, headers map[string]string, reqBodyHead string, reqSearchArea string, tailArea ...string) {
 	reqOnly := sliceBeforeResponseMarkers(reqSearchArea)
 	bodyTrim := strings.TrimSpace(sliceBeforeResponseMarkers(reqBodyHead))
 
@@ -459,6 +484,12 @@ func populateSessionFingerprint(sum *LogSummary, headers map[string]string, reqB
 	}
 	if hasSessionKeyHint(reqOnly) {
 		if m := reJSONSessionID.FindStringSubmatch(reqOnly); len(m) == 2 {
+			sum.SessionKey = "sid:" + strings.TrimSpace(m[1])
+			return
+		}
+	}
+	if len(tailArea) > 0 && tailArea[0] != "" && hasSessionKeyHint(tailArea[0]) {
+		if m := reJSONSessionID.FindStringSubmatch(tailArea[0]); len(m) == 2 {
 			sum.SessionKey = "sid:" + strings.TrimSpace(m[1])
 			return
 		}

@@ -120,10 +120,15 @@ func (c *wsClient) closeConn() {
 	c.writeMu.Unlock()
 }
 
+type knownLogState struct {
+	size    int64
+	modNano int64
+}
+
 type wsHub struct {
 	mu          sync.Mutex
 	clients     map[*wsClient]struct{}
-	knownLogIDs map[string]struct{}
+	knownLogs   map[string]knownLogState
 	listenAddr  string
 	port        int
 	srv         *http.Server
@@ -192,12 +197,12 @@ func startWSServerOn(listenAddr string, logsDir string) (*wsHub, string, func(),
 	}
 
 	h := &wsHub{
-		clients:     make(map[*wsClient]struct{}),
-		knownLogIDs: snapshotExistingLogIDs(logsDir),
-		listenAddr:  ln.Addr().String(),
-		port:        port,
-		stopCh:      make(chan struct{}),
-		pokeCh:      make(chan struct{}, 4),
+		clients:    make(map[*wsClient]struct{}),
+		knownLogs:  snapshotKnownLogs(logsDir),
+		listenAddr: ln.Addr().String(),
+		port:       port,
+		stopCh:     make(chan struct{}),
+		pokeCh:     make(chan struct{}, 4),
 	}
 
 	mux := http.NewServeMux()
@@ -244,8 +249,8 @@ func (h *wsHub) poke() {
 	}
 }
 
-func snapshotExistingLogIDs(logsDir string) map[string]struct{} {
-	out := make(map[string]struct{})
+func snapshotKnownLogs(logsDir string) map[string]knownLogState {
+	out := make(map[string]knownLogState)
 	entries, err := os.ReadDir(logsDir)
 	if err != nil {
 		return out
@@ -256,10 +261,32 @@ func snapshotExistingLogIDs(logsDir string) map[string]struct{} {
 		}
 		name := e.Name()
 		if strings.HasSuffix(name, ".log") && name != "main.log" {
-			out[strings.TrimSuffix(name, ".log")] = struct{}{}
+			id := strings.TrimSuffix(name, ".log")
+			if info, errI := e.Info(); errI == nil {
+				out[id] = knownLogState{size: info.Size(), modNano: info.ModTime().UnixNano()}
+			}
 		}
 	}
 	return out
+}
+
+// isPartialLogWrite returns true if a very recently created small log file does not yet contain
+// an anchored === RESPONSE === header (common during non-atomic multi-MB writes on Windows).
+func isPartialLogWrite(fullPath string, info os.FileInfo) bool {
+	if info.Size() <= 0 {
+		return true
+	}
+	if time.Since(info.ModTime()) >= 3*time.Second || info.Size() >= 96*1024 {
+		return false
+	}
+	f, err := os.Open(fullPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, info.Size())
+	n, _ := f.Read(buf)
+	return findLastSectionHeaderBytes(buf[:n], []byte("=== RESPONSE ===")) < 0
 }
 
 func (h *wsHub) onFSChange(logsDir string) {
@@ -268,7 +295,7 @@ func (h *wsHub) onFSChange(logsDir string) {
 		return
 	}
 
-	var newIDs []string
+	var changedIDs []string
 	h.mu.Lock()
 	for _, e := range entries {
 		if e.IsDir() {
@@ -279,12 +306,19 @@ func (h *wsHub) onFSChange(logsDir string) {
 			continue
 		}
 		id := strings.TrimSuffix(name, ".log")
-		if _, seen := h.knownLogIDs[id]; !seen {
-			info, errI := e.Info()
-			if errI == nil && info.Size() > 0 {
-				h.knownLogIDs[id] = struct{}{}
-				newIDs = append(newIDs, id)
+		info, errI := e.Info()
+		if errI != nil || info.Size() <= 0 {
+			continue
+		}
+		prev, seen := h.knownLogs[id]
+		if !seen || info.Size() > prev.size {
+			fullPath := filepath.Join(logsDir, name)
+			if !seen && isPartialLogWrite(fullPath, info) {
+				// Wait for the next watcher tick so CLIProxyAPI finishes flushing the response
+				continue
 			}
+			h.knownLogs[id] = knownLogState{size: info.Size(), modNano: info.ModTime().UnixNano()}
+			changedIDs = append(changedIDs, id)
 		}
 	}
 	clients := make([]*wsClient, 0, len(h.clients))
@@ -293,11 +327,11 @@ func (h *wsHub) onFSChange(logsDir string) {
 	}
 	h.mu.Unlock()
 
-	if len(newIDs) == 0 || len(clients) == 0 {
+	if len(changedIDs) == 0 || len(clients) == 0 {
 		return
 	}
 
-	for _, id := range newIDs {
+	for _, id := range changedIDs {
 		fullPath := filepath.Join(logsDir, id+".log")
 		info, errStat := os.Stat(fullPath)
 		if errStat != nil {
