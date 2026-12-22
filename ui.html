@@ -53,6 +53,7 @@
     background: var(--bg-app);
     color: var(--text-main);
     height: 100vh;
+    height: 100dvh;
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -107,8 +108,100 @@
     flex: 1;
     min-height: 0;
   }
+  .mobile-back-btn {
+    display: none;
+    align-items: center;
+    gap: 4px;
+    font-weight: 600;
+  }
   @media (max-width: 960px) {
     .layout { grid-template-columns: 320px 1fr; }
+  }
+  @media (max-width: 860px) {
+    .layout {
+      grid-template-columns: 1fr;
+    }
+    .layout .sidebar {
+      width: 100%;
+      border-right: none;
+    }
+    .layout .detail-pane {
+      display: none;
+      width: 100%;
+    }
+    .layout.mobile-detail-open .sidebar {
+      display: none;
+    }
+    .layout.mobile-detail-open .detail-pane {
+      display: flex;
+    }
+    .mobile-back-btn {
+      display: inline-flex;
+    }
+    .toolbar {
+      padding: 10px;
+    }
+    .detail-header {
+      padding: 10px 12px;
+      gap: 8px;
+      flex-direction: column;
+      align-items: stretch;
+    }
+    .detail-header-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+      order: -1;
+    }
+    .meta-chips {
+      gap: 4px;
+      max-height: 86px;
+      overflow-y: auto;
+    }
+    .meta-chip {
+      font-size: 11px;
+      padding: 2px 6px;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .detail-scroll {
+      padding: 10px 10px 24px;
+      gap: 10px;
+    }
+    .msg-head {
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 8px 10px;
+    }
+    .msg-body {
+      padding: 10px 12px;
+      font-size: 14px;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .md-content table {
+      display: block;
+      width: 100%;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+    }
+    .md-content pre,
+    .tool-pre,
+    .raw-md-source,
+    .code-block-card pre {
+      max-width: 100%;
+      overflow-x: auto;
+      font-size: 12px;
+      -webkit-overflow-scrolling: touch;
+    }
+    dialog#rawDialog {
+      width: calc(100vw - 16px);
+      max-width: none;
+      max-height: 90dvh;
+    }
   }
   /* Left Sidebar */
   .sidebar {
@@ -1123,6 +1216,7 @@
       chipTokensVal: 'In {i} / Think {th} / Out {o}',
       jumpLatest: '⬇️ Latest Reply',
       openRaw: '📄 Raw Log',
+      mobileBack: '← Back to List',
       olderTurnsInfo: '{n} earlier timeline steps hidden',
       loadMore100: '📜 Load Previous 100',
       expandAllTurns: 'Expand All',
@@ -1272,6 +1366,7 @@
       chipTokensVal: '輸入 {i} / 思考 {th} / 輸出 {o}',
       jumpLatest: '⬇️ 最終回覆',
       openRaw: '📄 原始 Raw 日誌',
+      mobileBack: '← 返回列表',
       olderTurnsInfo: '尚有前序 {n} 步歷史對話未展開',
       loadMore100: '📜 往前載入 100 步',
       expandAllTurns: '全部展開',
@@ -1421,6 +1516,7 @@
       chipTokensVal: '输入 {i} / 思考 {th} / 输出 {o}',
       jumpLatest: '⬇️ 最终回复',
       openRaw: '📄 原始 Raw 日志',
+      mobileBack: '← 返回列表',
       olderTurnsInfo: '尚有前序 {n} 步历史对话未展开',
       loadMore100: '📜 往前加载 100 步',
       expandAllTurns: '全部展开',
@@ -1618,6 +1714,23 @@
   let knownKeys = new Set();
   let knownModels = new Set();
   let knownDates = new Set();
+
+  const layoutEl = document.querySelector('.layout');
+  function isMobileViewport() {
+    return window.innerWidth <= 860;
+  }
+  function openMobileDetail() {
+    if (layoutEl && isMobileViewport()) layoutEl.classList.add('mobile-detail-open');
+  }
+  function closeMobileDetail() {
+    if (layoutEl) layoutEl.classList.remove('mobile-detail-open');
+  }
+  window.addEventListener('resize', () => {
+    if (!isMobileViewport()) closeMobileDetail();
+  });
+  document.getElementById('detailPane')?.addEventListener('click', (e) => {
+    if (e.target.closest('#mobileBackBtn')) closeMobileDetail();
+  });
 
   const authBar = document.getElementById('authBar');
   const mgmtKeyInput = document.getElementById('mgmtKeyInput');
@@ -2645,7 +2758,11 @@
       el.addEventListener('click', () => selectSession(el.dataset.sessionId));
     });
     if (autoSelectFirst && !selectedSessionId && currentSessions.length > 0) {
-      selectSession(currentSessions[0].sessionId);
+      if (!isMobileViewport()) {
+        selectSession(currentSessions[0].sessionId, false);
+      } else {
+        dismissBootMask();
+      }
     } else {
       dismissBootMask();
     }
@@ -2952,8 +3069,9 @@
     });
   }
 
-  async function selectSession(sessionId) {
+  async function selectSession(sessionId, openMobile = true) {
     selectedSessionId = sessionId;
+    if (openMobile) openMobileDetail();
     unreadNewSessions.delete(sessionId);
     const matchingSess = currentSessions.find(s => s.sessionId === sessionId);
     if (matchingSess?.logIds) {
@@ -3022,9 +3140,12 @@
             <span class="meta-chip">${escapeHTML(t('chipTotalDur'))} <strong id="sessDurChip">${fmtDur(s.totalDurationMs)}</strong></span>
             <span class="meta-chip">${escapeHTML(t('chipCtxOut'))} <strong id="sessTokChip">${fmtTokens(s.latestUsage?.promptTokens || 0)} / ${fmtTokens(s.totalGenTokens || 0)}</strong></span>
           </div>
-          <div style="display:flex;gap:6px;">
-            ${s.stepCount > 1 ? `<button id="jumpBottomBtn" class="btn" type="button">${escapeHTML(t('jumpLatest'))}</button>` : ''}
-            <button id="openLatestRawBtn" class="btn" type="button">${escapeHTML(t('openRaw'))}</button>
+          <div class="detail-header-actions" style="display:flex;gap:6px;">
+            <button id="mobileBackBtn" class="btn mobile-back-btn" type="button">${escapeHTML(t('mobileBack'))}</button>
+            <div style="display:flex;gap:6px;">
+              ${s.stepCount > 1 ? `<button id="jumpBottomBtn" class="btn" type="button">${escapeHTML(t('jumpLatest'))}</button>` : ''}
+              <button id="openLatestRawBtn" class="btn" type="button">${escapeHTML(t('openRaw'))}</button>
+            </div>
           </div>
         </header>
         <div id="sessionScroll" class="detail-scroll">
@@ -3195,8 +3316,9 @@
       </div>`;
   }
 
-  async function selectLog(id) {
+  async function selectLog(id, openMobile = true) {
     selectedId = id;
+    if (openMobile) openMobileDetail();
     unreadNewIds.delete(id);
     reqListEl.querySelectorAll('.req-item[data-id]').forEach(el => {
       const isMatch = el.dataset.id === id;
@@ -3266,7 +3388,8 @@
             <span class="meta-chip">${escapeHTML(t('chipDur'))} <strong>${fmtDur(d.durationMs)}</strong></span>
             <span class="meta-chip">${escapeHTML(t('chipTokens'))} <strong>${escapeHTML(t('chipTokensVal', { i: d.usage?.promptTokens || 0, th: d.usage?.thoughtTokens || 0, o: d.usage?.completionTokens || 0 }))}</strong></span>
           </div>
-          <div style="display:flex;gap:6px;">
+          <div class="detail-header-actions" style="display:flex;gap:6px;">
+            <button id="mobileBackBtn" class="btn mobile-back-btn" type="button">${escapeHTML(t('mobileBack'))}</button>
             <button id="openRawBtn" class="btn" type="button">${escapeHTML(t('openRaw'))}</button>
           </div>
         </header>
