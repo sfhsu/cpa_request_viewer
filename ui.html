@@ -50,6 +50,8 @@
   html {
     height: 100%;
     overflow: hidden;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
   }
   body {
     margin: 0;
@@ -125,103 +127,19 @@
     align-items: center;
     gap: 4px;
   }
-  .mobile-back-btn {
+  .btn.mobile-back-btn {
     display: none;
     align-items: center;
     gap: 4px;
-    font-weight: 600;
+    font-weight: 700;
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #ffffff;
   }
-  @media (max-width: 960px) {
-    .layout { grid-template-columns: 320px 1fr; }
-  }
-  @media (max-width: 860px) {
-    .layout {
-      grid-template-columns: 1fr;
-    }
-    .layout .sidebar {
-      width: 100%;
-      border-right: none;
-    }
-    .layout .detail-pane {
-      display: none;
-      width: 100%;
-    }
-    .layout.mobile-detail-open .sidebar {
-      display: none;
-    }
-    .layout.mobile-detail-open .detail-pane {
-      display: flex;
-    }
-    .mobile-back-btn {
-      display: inline-flex;
-    }
-    .desktop-sidebar-btn {
-      display: none;
-    }
-    .toolbar {
-      padding: 10px;
-    }
-    .detail-header {
-      padding: 10px 12px;
-      gap: 8px;
-      flex-direction: column;
-      align-items: stretch;
-    }
-    .detail-header-actions {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 6px;
-      flex-wrap: wrap;
-      order: -1;
-    }
-    .meta-chips {
-      gap: 4px;
-      max-height: 86px;
-      overflow-y: auto;
-    }
-    .meta-chip {
-      font-size: 11px;
-      padding: 2px 6px;
-      max-width: 100%;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .detail-scroll {
-      padding: 10px 10px 24px;
-      gap: 10px;
-    }
-    .msg-head {
-      flex-wrap: wrap;
-      gap: 6px;
-      padding: 8px 10px;
-    }
-    .msg-body {
-      padding: 10px 12px;
-      font-size: 14px;
-      overflow-wrap: anywhere;
-      word-break: break-word;
-    }
-    .md-content table {
-      display: block;
-      width: 100%;
-      overflow-x: auto;
-      -webkit-overflow-scrolling: touch;
-    }
-    .md-content pre,
-    .tool-pre,
-    .raw-md-source,
-    .code-block-card pre {
-      max-width: 100%;
-      overflow-x: auto;
-      font-size: 12px;
-      -webkit-overflow-scrolling: touch;
-    }
-    dialog#rawDialog {
-      width: calc(100vw - 16px);
-      max-width: none;
-      max-height: 90dvh;
-    }
+  .btn.mobile-back-btn:hover {
+    background: var(--border-active);
+    border-color: var(--border-active);
+    color: #ffffff;
   }
   /* Left Sidebar */
   .sidebar {
@@ -231,9 +149,10 @@
     flex-direction: column;
     min-height: 0;
     min-width: 0;
-    overflow-x: hidden;
+    overflow: hidden;
   }
   .toolbar {
+    flex-shrink: 0;
     padding: 12px;
     border-bottom: 1px solid var(--border);
     display: flex;
@@ -564,12 +483,49 @@
   }
   /* Right Detail Panel */
   .detail-pane {
+    position: relative;
     display: flex;
     flex-direction: column;
     height: 100%;
     min-height: 0;
     min-width: 0;
     overflow: hidden;
+  }
+  .scroll-top-fab {
+    position: absolute;
+    right: 16px;
+    bottom: 20px;
+    z-index: 30;
+    width: 38px;
+    height: 38px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-panel);
+    color: var(--text-main);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transform: translateY(8px);
+    transition: opacity 0.18s ease, visibility 0.18s ease, transform 0.18s ease, background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  }
+  .scroll-top-fab.visible {
+    opacity: 0.92;
+    visibility: visible;
+    pointer-events: auto;
+    transform: translateY(0);
+  }
+  @media (hover: hover) {
+    .scroll-top-fab.visible:hover {
+      opacity: 1;
+      background: var(--bg-card-hover);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
   }
   .empty-state {
     margin: auto;
@@ -586,7 +542,25 @@
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    gap: 8px 10px;
+  }
+  .detail-scroll > .detail-header {
+    margin: -20px -24px 18px;
+  }
+  .detail-header-actions {
+    flex-basis: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .detail-header-nav,
+  .detail-header-extra {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
   }
   .meta-chips {
     display: flex;
@@ -1033,6 +1007,116 @@
   @keyframes bootSpin {
     to { transform: rotate(360deg); }
   }
+  /* Responsive Overrides (kept at end of <style> so cascade overrides desktop base rules) */
+  @media (max-width: 960px) {
+    .layout { grid-template-columns: 320px 1fr; }
+  }
+  @media (max-width: 860px) {
+    .layout {
+      grid-template-columns: 1fr;
+    }
+    .layout .sidebar {
+      width: 100%;
+      border-right: none;
+      overflow-y: auto;
+      overflow-x: hidden;
+      -webkit-overflow-scrolling: touch;
+      overscroll-behavior: contain;
+      touch-action: pan-y;
+    }
+    .req-list {
+      flex: 0 0 auto;
+      overflow: visible;
+      padding: 8px 8px 24px;
+    }
+    .search-input,
+    .select-input {
+      font-size: 16px !important;
+    }
+    .layout .detail-pane {
+      display: none;
+      width: 100%;
+    }
+    .layout.mobile-detail-open .sidebar {
+      display: none;
+    }
+    .layout.mobile-detail-open .detail-pane {
+      display: flex;
+    }
+    .btn.mobile-back-btn {
+      display: inline-flex;
+    }
+    .desktop-sidebar-btn {
+      display: none;
+    }
+    .toolbar {
+      padding: 42px 10px 10px;
+    }
+    .detail-header {
+      padding: 10px 12px;
+      gap: 8px;
+      flex-direction: column;
+      flex-wrap: nowrap;
+      align-items: stretch;
+    }
+    .detail-scroll > .detail-header {
+      margin: -10px -10px 10px;
+    }
+    .detail-header-actions {
+      flex-basis: auto;
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .meta-chips {
+      gap: 4px;
+    }
+    .meta-chip {
+      font-size: 11px;
+      padding: 2px 6px;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .detail-scroll {
+      padding: 10px 10px 24px;
+      gap: 10px;
+    }
+    .msg-head {
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 8px 10px;
+    }
+    .msg-body {
+      padding: 10px 12px;
+      font-size: 14px;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .md-content table {
+      display: block;
+      width: 100%;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+    }
+    .md-content pre,
+    .tool-pre,
+    .raw-md-source,
+    .code-block-card pre {
+      max-width: 100%;
+      overflow-x: auto;
+      font-size: 12px;
+      -webkit-overflow-scrolling: touch;
+    }
+    dialog#rawDialog {
+      width: calc(100vw - 16px);
+      max-width: none;
+      max-height: 90dvh;
+    }
+  }
 </style>
 </head>
 <body>
@@ -1246,6 +1330,7 @@
       mobileBack: '← Back to List',
       hideSidebar: '◧ Hide List',
       showSidebar: '☰ Show List',
+      backToTop: 'Back to top',
       olderTurnsInfo: '{n} earlier timeline steps hidden',
       loadMore100: '📜 Load Previous 100',
       expandAllTurns: 'Expand All',
@@ -1396,10 +1481,9 @@
       jumpLatest: '⬇️ 最終回覆',
       openRaw: '📄 原始 Raw 日誌',
       mobileBack: '← 返回列表',
-      hideSidebar: '◧ 收起列表',
-      showSidebar: '☰ 展开列表',
       hideSidebar: '◧ 收合列表',
       showSidebar: '☰ 展開列表',
+      backToTop: '回到頂端',
       olderTurnsInfo: '尚有前序 {n} 步歷史對話未展開',
       loadMore100: '📜 往前載入 100 步',
       expandAllTurns: '全部展開',
@@ -1552,8 +1636,7 @@
       mobileBack: '← 返回列表',
       hideSidebar: '◧ 收起列表',
       showSidebar: '☰ 展开列表',
-      hideSidebar: '◧ 收合列表',
-      showSidebar: '☰ 展開列表',
+      backToTop: '回到顶部',
       olderTurnsInfo: '尚有前序 {n} 步历史对话未展开',
       loadMore100: '📜 往前加载 100 步',
       expandAllTurns: '全部展开',
@@ -1752,7 +1835,85 @@
   let knownModels = new Set();
   let knownDates = new Set();
 
+  // Compact CLIProxyAPI host floating toolbar while this plugin iframe is active (same-origin only)
+  const HOST_COMPACT_STYLE_ID = 'cpa-rv-host-compact-toolbar';
+  function installHostCompactToolbar() {
+    try {
+      if (window.parent === window || !window.parent.document?.head) return;
+      const pdoc = window.parent.document;
+      if (pdoc.getElementById(HOST_COMPACT_STYLE_ID)) return;
+      const st = pdoc.createElement('style');
+      st.id = HOST_COMPACT_STYLE_ID;
+      st.textContent = `
+        .main-header .mobile-sidebar-actions,
+        .main-header .header-actions {
+          --floating-control-size: 26px !important;
+          padding: 2px !important;
+          gap: 2px !important;
+          border-radius: 9px !important;
+          top: 6px !important;
+          opacity: 0.86;
+          transition: opacity 0.15s ease;
+        }
+        .main-header .mobile-sidebar-actions:hover,
+        .main-header .header-actions:hover {
+          opacity: 1;
+        }
+        .main-header .mobile-sidebar-actions .btn,
+        .main-header .header-actions .btn {
+          border-radius: 7px !important;
+        }
+        .main-header .mobile-sidebar-actions .btn svg,
+        .main-header .header-actions .btn svg {
+          width: 14px !important;
+          height: 14px !important;
+        }
+      `;
+      pdoc.head.appendChild(st);
+    } catch (_) {}
+  }
+  function removeHostCompactToolbar() {
+    try {
+      if (window.parent === window || !window.parent.document) return;
+      window.parent.document.getElementById(HOST_COMPACT_STYLE_ID)?.remove();
+    } catch (_) {}
+  }
+  installHostCompactToolbar();
+  window.addEventListener('pagehide', removeHostCompactToolbar);
+  window.addEventListener('beforeunload', removeHostCompactToolbar);
+
   const layoutEl = document.querySelector('.layout');
+  const sidebarEl = document.querySelector('.sidebar');
+  function renderScrollTopFabHTML() {
+    const label = escapeHTML(t('backToTop'));
+    return `<button id="scrollTopBtn" class="scroll-top-fab" type="button" title="${label}" aria-label="${label}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg></button>`;
+  }
+  function bindDetailScrollTop() {
+    const scrollEl = document.querySelector('#detailPane .detail-scroll');
+    const fab = document.getElementById('scrollTopBtn');
+    if (!scrollEl || !fab) return;
+    let scrollingToTop = false;
+    const syncFab = () => {
+      if (scrollEl.scrollTop <= 20) scrollingToTop = false;
+      if (scrollingToTop) return;
+      fab.classList.toggle('visible', scrollEl.scrollTop > 120);
+    };
+    const cancelAutoScrollGuard = () => {
+      if (scrollingToTop) {
+        scrollingToTop = false;
+      }
+    };
+    scrollEl.addEventListener('scroll', syncFab, { passive: true });
+    scrollEl.addEventListener('touchstart', cancelAutoScrollGuard, { passive: true });
+    scrollEl.addEventListener('wheel', cancelAutoScrollGuard, { passive: true });
+    fab.addEventListener('click', () => {
+      scrollingToTop = true;
+      fab.classList.remove('visible');
+      fab.blur();
+      scrollEl.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+    syncFab();
+  }
   let sidebarCollapsed = false;
   try { sidebarCollapsed = localStorage.getItem('cpa-rv-sidebar-collapsed') === '1'; } catch (_) {}
   function isMobileViewport() {
@@ -1777,7 +1938,6 @@
     if (layoutEl) layoutEl.classList.remove('mobile-detail-open');
   }
   window.addEventListener('resize', () => {
-    if (!isMobileViewport()) closeMobileDetail();
     applySidebarCollapsed();
   });
   document.getElementById('detailPane')?.addEventListener('click', (e) => {
@@ -2743,7 +2903,8 @@
       return;
     }
 
-    const prevScroll = reqListEl.scrollTop;
+    const listScrollHost = isMobileViewport() ? (sidebarEl || reqListEl) : reqListEl;
+    const prevScroll = listScrollHost.scrollTop;
     const groups = [];
     const groupMap = new Map();
     for (const entry of sourceList) {
@@ -2790,7 +2951,7 @@
         <button id="loadMoreLogsBtn" class="btn load-more-btn" type="button">${escapeHTML(t('loadMoreLogs', { n: PAGE_STEP }))}</button>
       </div>` : '');
 
-    reqListEl.scrollTop = prevScroll;
+    listScrollHost.scrollTop = prevScroll;
 
     document.getElementById('loadMoreLogsBtn')?.addEventListener('click', (e) => {
       const btn = e.currentTarget;
@@ -3183,36 +3344,40 @@
         .join('');
 
       detailPaneEl.innerHTML = `
-        <header class="detail-header">
-          <div class="meta-chips" id="sessionHeaderChips">
-            <span class="meta-chip">${escapeHTML(t('chipSteps'))} <strong id="sessStepChip">${escapeHTML(t('chipStepsVal', { n: s.stepCount || 1 }))}${s.raterCount ? escapeHTML(t('chipStepsRater', { n: s.raterCount })) : ''}</strong></span>
-            <span class="meta-chip">${escapeHTML(t('chipTime'))} <strong id="sessTimeChip">${escapeHTML(fmtTime(s.startedAt))}${s.stepCount > 1 ? ` ➔ ${escapeHTML(fmtTimeOnly(s.timestamp))}` : ''}</strong></span>
-            <span class="meta-chip">${escapeHTML(t('chipIP'))} <strong>${escapeHTML(s.clientIp || t('ipUnknown'))}</strong></span>
-            <span class="meta-chip">API Key: <strong>${escapeHTML(s.apiKey || '-')}</strong></span>
-            <span class="meta-chip">${escapeHTML(t('chipModel'))} <strong>${escapeHTML(modelInfo)}</strong></span>
-            ${s.accountLabel ? `<span class="meta-chip">${escapeHTML(t('chipAcc'))} <strong>${escapeHTML(s.accountLabel)}</strong></span>` : ''}
-            <span class="meta-chip">${escapeHTML(t('chipTotalDur'))} <strong id="sessDurChip">${fmtDur(s.totalDurationMs)}</strong></span>
-            <span class="meta-chip">${escapeHTML(t('chipCtxOut'))} <strong id="sessTokChip">${fmtTokens(s.latestUsage?.promptTokens || 0)} / ${fmtTokens(s.totalGenTokens || 0)}</strong></span>
-          </div>
-          <div class="detail-header-actions" style="display:flex;gap:6px;">
-            <button id="mobileBackBtn" class="btn mobile-back-btn" type="button">${escapeHTML(t('mobileBack'))}</button>
-            <button id="toggleSidebarBtn" class="btn desktop-sidebar-btn" type="button">${escapeHTML(sidebarCollapsed ? t('showSidebar') : t('hideSidebar'))}</button>
-            <div style="display:flex;gap:6px;">
-              ${s.stepCount > 1 ? `<button id="jumpBottomBtn" class="btn" type="button">${escapeHTML(t('jumpLatest'))}</button>` : ''}
-              <button id="openLatestRawBtn" class="btn" type="button">${escapeHTML(t('openRaw'))}</button>
-            </div>
-          </div>
-        </header>
         <div id="sessionScroll" class="detail-scroll">
+          <header class="detail-header">
+            <div class="meta-chips" id="sessionHeaderChips">
+              <span class="meta-chip">${escapeHTML(t('chipSteps'))} <strong id="sessStepChip">${escapeHTML(t('chipStepsVal', { n: s.stepCount || 1 }))}${s.raterCount ? escapeHTML(t('chipStepsRater', { n: s.raterCount })) : ''}</strong></span>
+              <span class="meta-chip">${escapeHTML(t('chipTime'))} <strong id="sessTimeChip">${escapeHTML(fmtTime(s.startedAt))}${s.stepCount > 1 ? ` ➔ ${escapeHTML(fmtTimeOnly(s.timestamp))}` : ''}</strong></span>
+              <span class="meta-chip">${escapeHTML(t('chipIP'))} <strong>${escapeHTML(s.clientIp || t('ipUnknown'))}</strong></span>
+              <span class="meta-chip">API Key: <strong>${escapeHTML(s.apiKey || '-')}</strong></span>
+              <span class="meta-chip">${escapeHTML(t('chipModel'))} <strong>${escapeHTML(modelInfo)}</strong></span>
+              ${s.accountLabel ? `<span class="meta-chip">${escapeHTML(t('chipAcc'))} <strong>${escapeHTML(s.accountLabel)}</strong></span>` : ''}
+              <span class="meta-chip">${escapeHTML(t('chipTotalDur'))} <strong id="sessDurChip">${fmtDur(s.totalDurationMs)}</strong></span>
+              <span class="meta-chip">${escapeHTML(t('chipCtxOut'))} <strong id="sessTokChip">${fmtTokens(s.latestUsage?.promptTokens || 0)} / ${fmtTokens(s.totalGenTokens || 0)}</strong></span>
+            </div>
+            <div class="detail-header-actions">
+              <div class="detail-header-nav">
+                <button id="mobileBackBtn" class="btn mobile-back-btn" type="button">${escapeHTML(t('mobileBack'))}</button>
+                <button id="toggleSidebarBtn" class="btn desktop-sidebar-btn" type="button">${escapeHTML(sidebarCollapsed ? t('showSidebar') : t('hideSidebar'))}</button>
+              </div>
+              <div class="detail-header-extra">
+                ${s.stepCount > 1 ? `<button id="jumpBottomBtn" class="btn" type="button">${escapeHTML(t('jumpLatest'))}</button>` : ''}
+                <button id="openLatestRawBtn" class="btn" type="button">${escapeHTML(t('openRaw'))}</button>
+              </div>
+            </div>
+          </header>
           ${olderBarHTML}
           <div id="timelineContainer">${sliceHTML}</div>
           ${priorHistoryAccHTML}
           ${sysAndToolsAcc}
         </div>
+        ${renderScrollTopFabHTML()}
       `;
 
       const scrollEl = document.getElementById('sessionScroll');
       const tlContainer = document.getElementById('timelineContainer');
+      bindDetailScrollTop();
       bindTimelineInteractiveControls(detailPaneEl);
 
       // Lazy-render priorHistory only when expanded so clicking any card is instant (< 5ms)
@@ -3432,24 +3597,28 @@
         </details>` : '';
 
       detailPaneEl.innerHTML = `
-        <header class="detail-header">
-          <div class="meta-chips">
-            <span class="meta-chip">ID: <strong>${escapeHTML(d.shortId)}</strong></span>
-            <span class="meta-chip">${escapeHTML(t('chipTime'))} <strong>${escapeHTML(fmtTime(d.timestamp))}</strong></span>
-            <span class="meta-chip">${escapeHTML(t('chipIP'))} <strong>${escapeHTML(d.clientIp || t('ipUnknown'))}</strong></span>
-            <span class="meta-chip">API Key: <strong>${escapeHTML(d.apiKey || '-')}</strong></span>
-            <span class="meta-chip">${escapeHTML(t('chipModel'))} <strong>${escapeHTML(modelInfo)}${d.thinkingLevel ? ` (${escapeHTML(d.thinkingLevel)})` : ''}</strong></span>
-            ${d.accountLabel ? `<span class="meta-chip">${escapeHTML(t('chipAcc'))} <strong>${escapeHTML(d.accountLabel)}</strong></span>` : ''}
-            <span class="meta-chip">${escapeHTML(t('chipDur'))} <strong>${fmtDur(d.durationMs)}</strong></span>
-            <span class="meta-chip">${escapeHTML(t('chipTokens'))} <strong>${escapeHTML(t('chipTokensVal', { i: d.usage?.promptTokens || 0, th: d.usage?.thoughtTokens || 0, o: d.usage?.completionTokens || 0 }))}</strong></span>
-          </div>
-          <div class="detail-header-actions" style="display:flex;gap:6px;">
-            <button id="mobileBackBtn" class="btn mobile-back-btn" type="button">${escapeHTML(t('mobileBack'))}</button>
-            <button id="toggleSidebarBtn" class="btn desktop-sidebar-btn" type="button">${escapeHTML(sidebarCollapsed ? t('showSidebar') : t('hideSidebar'))}</button>
-            <button id="openRawBtn" class="btn" type="button">${escapeHTML(t('openRaw'))}</button>
-          </div>
-        </header>
         <div class="detail-scroll">
+          <header class="detail-header">
+            <div class="meta-chips">
+              <span class="meta-chip">ID: <strong>${escapeHTML(d.shortId)}</strong></span>
+              <span class="meta-chip">${escapeHTML(t('chipTime'))} <strong>${escapeHTML(fmtTime(d.timestamp))}</strong></span>
+              <span class="meta-chip">${escapeHTML(t('chipIP'))} <strong>${escapeHTML(d.clientIp || t('ipUnknown'))}</strong></span>
+              <span class="meta-chip">API Key: <strong>${escapeHTML(d.apiKey || '-')}</strong></span>
+              <span class="meta-chip">${escapeHTML(t('chipModel'))} <strong>${escapeHTML(modelInfo)}${d.thinkingLevel ? ` (${escapeHTML(d.thinkingLevel)})` : ''}</strong></span>
+              ${d.accountLabel ? `<span class="meta-chip">${escapeHTML(t('chipAcc'))} <strong>${escapeHTML(d.accountLabel)}</strong></span>` : ''}
+              <span class="meta-chip">${escapeHTML(t('chipDur'))} <strong>${fmtDur(d.durationMs)}</strong></span>
+              <span class="meta-chip">${escapeHTML(t('chipTokens'))} <strong>${escapeHTML(t('chipTokensVal', { i: d.usage?.promptTokens || 0, th: d.usage?.thoughtTokens || 0, o: d.usage?.completionTokens || 0 }))}</strong></span>
+            </div>
+            <div class="detail-header-actions">
+              <div class="detail-header-nav">
+                <button id="mobileBackBtn" class="btn mobile-back-btn" type="button">${escapeHTML(t('mobileBack'))}</button>
+                <button id="toggleSidebarBtn" class="btn desktop-sidebar-btn" type="button">${escapeHTML(sidebarCollapsed ? t('showSidebar') : t('hideSidebar'))}</button>
+              </div>
+              <div class="detail-header-extra">
+                <button id="openRawBtn" class="btn" type="button">${escapeHTML(t('openRaw'))}</button>
+              </div>
+            </div>
+          </header>
           <section class="msg-card msg-user">
             <div class="msg-head">
               <span>${escapeHTML(t('reqInputTitle'))}</span>
@@ -3485,7 +3654,10 @@
           ${historyAcc}
           ${sysAndToolsAcc}
         </div>
+        ${renderScrollTopFabHTML()}
       `;
+
+      bindDetailScrollTop();
 
       detailPaneEl.querySelectorAll('.copy-btn').forEach(btn => {
         btn.addEventListener('click', async () => {
