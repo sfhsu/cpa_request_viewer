@@ -1571,17 +1571,22 @@
 
   function getManagementKey() {
     try {
-      const own = localStorage.getItem('cpa-rv-mgmt-key');
-      if (own) return own;
-      const rawAuth = localStorage.getItem('cli-proxy-auth');
-      const parsed = deobfuscateCPAMC(rawAuth);
-      const k = parsed?.state?.managementKey || parsed?.managementKey;
-      if (k) return k;
+      for (const store of [localStorage, sessionStorage]) {
+        const own = store.getItem('cpa-rv-mgmt-key');
+        if (own) return own;
+        const rawAuth = store.getItem('cli-proxy-auth');
+        if (rawAuth) {
+          const parsed = deobfuscateCPAMC(rawAuth);
+          const k = parsed?.state?.managementKey || parsed?.managementKey;
+          if (k) return k;
+        }
+      }
     } catch (_) {}
     return '';
   }
 
   let mgmtKey = getManagementKey();
+  let authBlocked = false;
   let selectedId = '';
   let autoRefresh = true;
   let knownKeys = new Set();
@@ -1604,11 +1609,14 @@
     const v = mgmtKeyInput.value.trim();
     if (!v) return;
     mgmtKey = v;
+    authBlocked = false;
     try { localStorage.setItem('cpa-rv-mgmt-key', v); } catch (_) {}
     authBar.classList.remove('visible');
     applyStaticI18n();
-  updateModeTabCounts();
-  connectWebSocket();
+    updateModeTabCounts();
+    hasBootLoaded = true;
+    fetchListHTTP(true);
+    connectWebSocket();
   });
   mgmtKeyInput.addEventListener('keydown', e => {
     if (e.key === 'Enter') document.getElementById('saveKeyBtn').click();
@@ -1635,10 +1643,18 @@
       headers: mgmtKey ? { 'Authorization': `Bearer ${mgmtKey}` } : {}
     });
     if (res.status === 401 || res.status === 403) {
+      authBlocked = true;
+      stopFallbackPolling();
+      clearTimeout(wsReconnectTimer);
       authBar.classList.add('visible');
       dismissBootMask();
+      if (res.status === 403) {
+        const errTxt = (await res.text().catch(() => '')).trim();
+        throw new Error(errTxt ? `HTTP 403: ${errTxt}` : 'HTTP 403: Access temporarily blocked (rate limit / IP lockout)');
+      }
       throw new Error(t('authError401'));
     }
+    authBlocked = false;
     authBar.classList.remove('visible');
     if (!res.ok) {
       const errTxt = await res.text();
@@ -3387,8 +3403,13 @@
   });
 
   function startFallbackPolling() {
+    if (authBlocked || !mgmtKey) return;
     if (wsFallbackPollTimer) return;
     wsFallbackPollTimer = setInterval(() => {
+      if (authBlocked || !mgmtKey) {
+        stopFallbackPolling();
+        return;
+      }
       if (autoRefresh && !wsReady && !document.hidden) fetchListHTTP(false);
     }, 12000);
   }
@@ -3417,6 +3438,11 @@
 
   async function connectWebSocket() {
     clearTimeout(wsReconnectTimer);
+    if (authBlocked || !mgmtKey) {
+      wsConnecting = false;
+      updateWSBadge();
+      return;
+    }
     if (wsConn) {
       try { wsConn.onclose = null; wsConn.close(); } catch (_) {}
       wsConn = null;
@@ -3500,6 +3526,7 @@
     } catch (err) {
       wsConnecting = false;
       updateWSBadge();
+      if (authBlocked) return;
       if (!hasBootLoaded) fetchListHTTP(true);
       startFallbackPolling();
     }
@@ -3514,10 +3541,18 @@
   applyStaticI18n();
   updateModeTabCounts();
   updateWSBadge();
-  // Fire initial HTTP list fetch in parallel with WebSocket handshake so first paint never blocks on WS negotiation
-  hasBootLoaded = true;
-  fetchListHTTP(true);
-  connectWebSocket();
+  if (!mgmtKey) {
+    // Do not send unauthenticated requests (which would trigger CLIProxyAPI's 401 IP lockout); prompt cleanly instead
+    authBlocked = true;
+    authBar.classList.add('visible');
+    reqListEl.innerHTML = `<div class="empty-state">${escapeHTML(t('authError401'))}</div>`;
+    dismissBootMask();
+  } else {
+    // Fire initial HTTP list fetch in parallel with WebSocket handshake so first paint never blocks on WS negotiation
+    hasBootLoaded = true;
+    fetchListHTTP(true);
+    connectWebSocket();
+  }
 })();
 </script>
 </body>
