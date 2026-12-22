@@ -114,6 +114,17 @@
     min-height: 0;
     overflow: hidden;
   }
+  .layout.sidebar-collapsed {
+    grid-template-columns: 1fr;
+  }
+  .layout.sidebar-collapsed .sidebar {
+    display: none;
+  }
+  .desktop-sidebar-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
   .mobile-back-btn {
     display: none;
     align-items: center;
@@ -143,6 +154,9 @@
     }
     .mobile-back-btn {
       display: inline-flex;
+    }
+    .desktop-sidebar-btn {
+      display: none;
     }
     .toolbar {
       padding: 10px;
@@ -1230,6 +1244,8 @@
       jumpLatest: '⬇️ Latest Reply',
       openRaw: '📄 Raw Log',
       mobileBack: '← Back to List',
+      hideSidebar: '◧ Hide List',
+      showSidebar: '☰ Show List',
       olderTurnsInfo: '{n} earlier timeline steps hidden',
       loadMore100: '📜 Load Previous 100',
       expandAllTurns: 'Expand All',
@@ -1380,6 +1396,10 @@
       jumpLatest: '⬇️ 最終回覆',
       openRaw: '📄 原始 Raw 日誌',
       mobileBack: '← 返回列表',
+      hideSidebar: '◧ 收起列表',
+      showSidebar: '☰ 展开列表',
+      hideSidebar: '◧ 收合列表',
+      showSidebar: '☰ 展開列表',
       olderTurnsInfo: '尚有前序 {n} 步歷史對話未展開',
       loadMore100: '📜 往前載入 100 步',
       expandAllTurns: '全部展開',
@@ -1530,6 +1550,10 @@
       jumpLatest: '⬇️ 最终回复',
       openRaw: '📄 原始 Raw 日志',
       mobileBack: '← 返回列表',
+      hideSidebar: '◧ 收起列表',
+      showSidebar: '☰ 展开列表',
+      hideSidebar: '◧ 收合列表',
+      showSidebar: '☰ 展開列表',
       olderTurnsInfo: '尚有前序 {n} 步历史对话未展开',
       loadMore100: '📜 往前加载 100 步',
       expandAllTurns: '全部展开',
@@ -1729,8 +1753,22 @@
   let knownDates = new Set();
 
   const layoutEl = document.querySelector('.layout');
+  let sidebarCollapsed = false;
+  try { sidebarCollapsed = localStorage.getItem('cpa-rv-sidebar-collapsed') === '1'; } catch (_) {}
   function isMobileViewport() {
     return window.innerWidth <= 860;
+  }
+  function applySidebarCollapsed() {
+    if (!layoutEl) return;
+    const active = !isMobileViewport() && sidebarCollapsed;
+    layoutEl.classList.toggle('sidebar-collapsed', active);
+    const btn = document.getElementById('toggleSidebarBtn');
+    if (btn) btn.textContent = active ? t('showSidebar') : t('hideSidebar');
+  }
+  function toggleDesktopSidebar() {
+    sidebarCollapsed = !sidebarCollapsed;
+    try { localStorage.setItem('cpa-rv-sidebar-collapsed', sidebarCollapsed ? '1' : '0'); } catch (_) {}
+    applySidebarCollapsed();
   }
   function openMobileDetail() {
     if (layoutEl && isMobileViewport()) layoutEl.classList.add('mobile-detail-open');
@@ -1740,10 +1778,13 @@
   }
   window.addEventListener('resize', () => {
     if (!isMobileViewport()) closeMobileDetail();
+    applySidebarCollapsed();
   });
   document.getElementById('detailPane')?.addEventListener('click', (e) => {
     if (e.target.closest('#mobileBackBtn')) closeMobileDetail();
+    if (e.target.closest('#toggleSidebarBtn')) toggleDesktopSidebar();
   });
+  applySidebarCollapsed();
 
   const authBar = document.getElementById('authBar');
   const mgmtKeyInput = document.getElementById('mgmtKeyInput');
@@ -3155,6 +3196,7 @@
           </div>
           <div class="detail-header-actions" style="display:flex;gap:6px;">
             <button id="mobileBackBtn" class="btn mobile-back-btn" type="button">${escapeHTML(t('mobileBack'))}</button>
+            <button id="toggleSidebarBtn" class="btn desktop-sidebar-btn" type="button">${escapeHTML(sidebarCollapsed ? t('showSidebar') : t('hideSidebar'))}</button>
             <div style="display:flex;gap:6px;">
               ${s.stepCount > 1 ? `<button id="jumpBottomBtn" class="btn" type="button">${escapeHTML(t('jumpLatest'))}</button>` : ''}
               <button id="openLatestRawBtn" class="btn" type="button">${escapeHTML(t('openRaw'))}</button>
@@ -3403,6 +3445,7 @@
           </div>
           <div class="detail-header-actions" style="display:flex;gap:6px;">
             <button id="mobileBackBtn" class="btn mobile-back-btn" type="button">${escapeHTML(t('mobileBack'))}</button>
+            <button id="toggleSidebarBtn" class="btn desktop-sidebar-btn" type="button">${escapeHTML(sidebarCollapsed ? t('showSidebar') : t('hideSidebar'))}</button>
             <button id="openRawBtn" class="btn" type="button">${escapeHTML(t('openRaw'))}</button>
           </div>
         </header>
