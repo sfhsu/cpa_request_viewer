@@ -93,10 +93,10 @@ var (
 	reFirstGemText         = regexp.MustCompile(`"parts"\s*:\s*\[\s*\{\s*"text"\s*:\s*"((?:\\.|[^"\\]){1,600})`)
 	reFirstOAIUser         = regexp.MustCompile(`"role"\s*:\s*"user"\s*,\s*"content"\s*:\s*"((?:\\.|[^"\\]){1,600})`)
 	reFirstOAIUser2        = regexp.MustCompile(`"content"\s*:\s*"((?:\\.|[^"\\]){1,600})"\s*,\s*"role"\s*:\s*"user"`)
-	reFirstOAIUserArr      = regexp.MustCompile(`"role"\s*:\s*"user"\s*,\s*"content"\s*:\s*\[\s*\{\s*"type"\s*:\s*"text"\s*,\s*"text"\s*:\s*"((?:\\.|[^"\\]){1,600})`)
+	reFirstOAIUserArr      = regexp.MustCompile(`"role"\s*:\s*"user"\s*,\s*"content"\s*:\s*\[\s*\{\s*"type"\s*:\s*"(?:text|input_text)"\s*,\s*"text"\s*:\s*"((?:\\.|[^"\\]){1,600})`)
 	reMultiTurnRole        = regexp.MustCompile(`"role"\s*:\s*"(?:model|assistant|tool)"`)
 	reSeverityNum          = regexp.MustCompile(`"severity"\s*:\s*(\d+)`)
-	reTopKeyAfterTurnArray = regexp.MustCompile(`\]\s*,\s*"(?:generationConfig|systemInstruction|system_instruction|safetySettings|toolConfig|stream|temperature|max_tokens|max_completion_tokens|thinking|reasoning_effort)"\s*:`)
+	reTopKeyAfterTurnArray = regexp.MustCompile(`\]\s*,\s*"(?:generationConfig|systemInstruction|system_instruction|safetySettings|toolConfig|stream|temperature|max_tokens|max_completion_tokens|max_output_tokens|thinking|reasoning_effort|reasoning|model|prompt_cache_key|parallel_tool_calls|store|metadata|tool_choice|instructions)"\s*:`)
 	reToolsKeyAfterArray   = regexp.MustCompile(`\]\s*,\s*"tools"\s*:\s*\[`)
 	reSysMsgInner          = regexp.MustCompile(`(?s)<SYSTEM_MESSAGE>\s*(.*?)\s*</SYSTEM_MESSAGE>`)
 	reOpenClawDiscordBody  = regexp.MustCompile(`(?s)UNTRUSTED Discord message body\s*\n(.*?)\n<<<END_EXTERNAL_UNTRUSTED_CONTENT`)
@@ -230,13 +230,19 @@ func findPrevCommaBeforeObject(s string, openBraceIdx int) int {
 }
 
 func findTurnArrayCloseBracket(tail string) int {
-	// Check ],"tools":[ BEFORE generic top-level keys like ],"reasoning_effort":,
-	// because OpenAI payloads often have {"messages":[...],"tools":[...],"reasoning_effort":"low"}.
+	// Pick the earliest match between ],"tools":[ and generic top-level keys (e.g. ],"model":, ],"reasoning_effort":)
+	// so we always land on the closing ']' of messages/contents/input rather than a later array like tools[].
+	best := -1
 	if loc := reToolsKeyAfterArray.FindStringIndex(tail); loc != nil {
-		return loc[0] // points right at ']' closing messages/contents
+		best = loc[0]
 	}
 	if loc := reTopKeyAfterTurnArray.FindStringIndex(tail); loc != nil {
-		return loc[0] // points right at ']'
+		if best < 0 || loc[0] < best {
+			best = loc[0]
+		}
+	}
+	if best >= 0 {
+		return best
 	}
 	// Check if JSON ends with "]}" (e.g. {"contents":[...]} or {"messages":[...]})
 	trimmed := strings.TrimRight(tail, " \t\r\n")
@@ -250,6 +256,12 @@ func findTurnArrayCloseBracket(tail string) int {
 }
 
 func parseSingleTurnObject(obj map[string]any) (ConversationTurn, bool) {
+	// OpenAI Responses API non-role item types (function_call, function_call_output, reasoning)
+	if itemType, _ := obj["type"].(string); itemType == "function_call" || itemType == "function_call_output" || itemType == "reasoning" {
+		turn, _, ok := parseResponsesInputItem(obj)
+		return turn, ok
+	}
+
 	role, _ := obj["role"].(string)
 	if role == "" {
 		role = "user"
@@ -434,8 +446,19 @@ func populateSessionFingerprint(sum *LogSummary, headers map[string]string, reqB
 			return
 		}
 	}
-	if strings.Contains(bodyTrim, "sessionId") || strings.Contains(bodyTrim, "session_id") || strings.Contains(bodyTrim, "conversation_id") || strings.Contains(bodyTrim, "conversationId") {
+	hasSessionKeyHint := func(s string) bool {
+		return strings.Contains(s, "sessionId") || strings.Contains(s, "session_id") ||
+			strings.Contains(s, "conversation_id") || strings.Contains(s, "conversationId") ||
+			strings.Contains(s, "prompt_cache_key")
+	}
+	if hasSessionKeyHint(bodyTrim) {
 		if m := reJSONSessionID.FindStringSubmatch(bodyTrim); len(m) == 2 {
+			sum.SessionKey = "sid:" + strings.TrimSpace(m[1])
+			return
+		}
+	}
+	if hasSessionKeyHint(reqOnly) {
+		if m := reJSONSessionID.FindStringSubmatch(reqOnly); len(m) == 2 {
 			sum.SessionKey = "sid:" + strings.TrimSpace(m[1])
 			return
 		}

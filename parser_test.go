@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -353,5 +354,194 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]}}],"mode
 		t.Fatalf("AuthProvider=%q AuthType=%q, want antigravity/oauth", it.AuthProvider, it.AuthType)
 	}
 }
+
+func TestOpenAIResponsesAPI_LargeInstructionsAndLargeCompletedSSE(t *testing.T) {
+	dir := t.TempDir()
+	bigInst := strings.Repeat("System guideline line for coding agent. ", 1800) // ~72 KB, pushes "model" and "prompt_cache_key" past 64 KB head buffer
+	bigCompletedPad := strings.Repeat("echoed_instructions_padding_", 3200)    // ~90 KB, pushes === RESPONSE === past 64 KB tail buffer
+
+	// Step 1: initial user prompt -> model returns reasoning + function_call
+	reqBody1 := `{"include":["reasoning.encrypted_content"],"instructions":"` + bigInst + `","input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"Follow repo style"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"Check server health"}]}],"model":"gpt-5.3-codex","prompt_cache_key":"resp-sess-42","tools":[{"type":"function","name":"run_check"}]}`
+	log1 := `=== REQUEST INFO ===
+URL: /v1/responses
+Method: POST
+Timestamp: 2026-12-22T10:00:00+08:00
+
+=== HEADERS ===
+Authorization: Bearer sk-resp1234567890abcd
+Content-Length: ` + strconv.Itoa(len(reqBody1)) + `
+
+=== REQUEST BODY ===
+` + reqBody1 + `
+
+=== API REQUEST 1 ===
+Timestamp: 2026-12-22T10:00:00+08:00
+Upstream URL: https://api.openai.com/v1/responses
+Auth: provider=codex, label=codex-demo@example.com, type=oauth
+
+=== API RESPONSE 1 ===
+Timestamp: 2026-12-22T10:00:03+08:00
+Status: 200
+
+=== RESPONSE ===
+Status: 200
+Content-Type: text/event-stream
+
+event: response.reasoning_summary_text.delta
+data: {"type":"response.reasoning_summary_text.delta","delta":"Need to run health check tool."}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","item":{"id":"fc_1","type":"function_call","call_id":"call_hc_1","name":"run_check","arguments":""}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"target\":\"api\"}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","call_id":"call_hc_1","name":"run_check","arguments":"{\"target\":\"api\"}"}}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_1","model":"gpt-5.3-codex","instructions":"` + bigCompletedPad + `","output":[{"id":"fc_1","type":"function_call","call_id":"call_hc_1","name":"run_check","arguments":"{\"target\":\"api\"}"}],"usage":{"input_tokens":1200,"output_tokens":85,"output_tokens_details":{"reasoning_tokens":30},"total_tokens":1285}}}
+`
+
+	// Step 2: tool continuation with function_call + function_call_output -> model returns final output_text
+	reqBody2 := `{"instructions":"` + bigInst + `","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Check server health"}]},{"type":"reasoning","summary":[{"type":"summary_text","text":"Need to run health check tool."}]},{"type":"function_call","call_id":"call_hc_1","name":"run_check","arguments":"{\"target\":\"api\"}"},{"type":"function_call_output","call_id":"call_hc_1","output":"status=ok latency=12ms"}],"model":"gpt-5.3-codex","prompt_cache_key":"resp-sess-42","tools":[{"type":"function","name":"run_check"}]}`
+	log2 := `=== REQUEST INFO ===
+URL: /v1/responses
+Method: POST
+Timestamp: 2026-12-22T10:00:05+08:00
+
+=== HEADERS ===
+Authorization: Bearer sk-resp1234567890abcd
+Content-Length: ` + strconv.Itoa(len(reqBody2)) + `
+
+=== REQUEST BODY ===
+` + reqBody2 + `
+
+=== API REQUEST 1 ===
+Timestamp: 2026-12-22T10:00:05+08:00
+Upstream URL: https://api.openai.com/v1/responses
+Auth: provider=codex, label=codex-demo@example.com, type=oauth
+
+=== API RESPONSE 1 ===
+Timestamp: 2026-12-22T10:00:08+08:00
+Status: 200
+
+=== RESPONSE ===
+Status: 200
+Content-Type: text/event-stream
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":"Server is healthy "}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":"(12ms latency)."}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_2","model":"gpt-5.3-codex","instructions":"` + bigCompletedPad + `","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Server is healthy (12ms latency)."}]}],"usage":{"input_tokens":1500,"output_tokens":42,"output_tokens_details":{"reasoning_tokens":12},"total_tokens":1542}}}
+`
+
+	id1 := "v1-responses-2026-12-22T100000-aaaa1111"
+	id2 := "v1-responses-2026-12-22T100005-bbbb2222"
+	if err := os.WriteFile(filepath.Join(dir, id1+".log"), []byte(log1), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, id2+".log"), []byte(log2), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := ListLogSummaries(dir, LogFilter{Limit: 10})
+	if err != nil {
+		t.Fatalf("ListLogSummaries failed: %v", err)
+	}
+	if len(res.Items) != 2 {
+		t.Fatalf("expected 2 items, got %d", len(res.Items))
+	}
+	// Verify both steps extracted model, status 200, usage (incl. reasoning_tokens), non-empty preview, and same prompt_cache_key session
+	for _, it := range res.Items {
+		if it.Model != "gpt-5.3-codex" {
+			t.Errorf("%s Model = %q, want gpt-5.3-codex", it.ID, it.Model)
+		}
+		if it.Status != 200 || it.IsError {
+			t.Errorf("%s Status=%d IsError=%v, want 200/false", it.ID, it.Status, it.IsError)
+		}
+		if it.SessionKey != "sid:resp-sess-42" {
+			t.Errorf("%s SessionKey = %q, want sid:resp-sess-42", it.ID, it.SessionKey)
+		}
+		if it.Usage.ThoughtTokens == 0 || it.Usage.CompletionTokens == 0 {
+			t.Errorf("%s Usage = %+v, want non-zero completion & thought tokens", it.ID, it.Usage)
+		}
+		if it.ResponsePreview == "" {
+			t.Errorf("%s ResponsePreview is empty", it.ID)
+		}
+	}
+
+	// Both steps must group into ONE session card (step 2 is a function_call_output continuation)
+	if len(res.Sessions) != 1 {
+		t.Fatalf("expected 1 grouped session, got %d: %+v", len(res.Sessions), res.Sessions)
+	}
+	sess := res.Sessions[0]
+	if sess.StepCount != 2 {
+		t.Fatalf("expected StepCount=2, got %d", sess.StepCount)
+	}
+
+	// Verify BuildSessionDetail produces clean timeline with zero error_attempt entries
+	sdet, err := BuildSessionDetail(dir, sess.SessionID)
+	if err != nil {
+		t.Fatalf("BuildSessionDetail failed: %v", err)
+	}
+	for _, entry := range sdet.Timeline {
+		if entry.Kind == "error_attempt" {
+			t.Fatalf("unexpected error_attempt in Responses API timeline: %+v", entry)
+		}
+	}
+
+	// Verify ParseLogDetail on step 1 merges developer role into SystemPrompt
+	det1, err := ParseLogDetail(dir, id1)
+	if err != nil {
+		t.Fatalf("ParseLogDetail step 1 failed: %v", err)
+	}
+	if !strings.Contains(det1.SystemPrompt, "Follow repo style") {
+		t.Errorf("expected developer role merged into SystemPrompt")
+	}
+
+	// Verify ParseLogDetail on step 2 parses declared tools, reasoning, function_call, function_call_output, and final output_text
+	det2, err := ParseLogDetail(dir, id2)
+	if err != nil {
+		t.Fatalf("ParseLogDetail failed: %v", err)
+	}
+	if len(det2.DeclaredTools) != 1 || det2.DeclaredTools[0] != "run_check" {
+		t.Errorf("DeclaredTools = %v, want [run_check]", det2.DeclaredTools)
+	}
+	if det2.ResponseText != "Server is healthy (12ms latency)." {
+		t.Errorf("ResponseText = %q", det2.ResponseText)
+	}
+	for _, turn := range det2.HistoryTurns {
+		if turn.Role == "user" && turn.Text == "" && len(turn.ToolResults) == 0 {
+			t.Errorf("found blank user turn in HistoryTurns: %+v", turn)
+		}
+	}
+}
+
+func TestOpenAIResponsesAPI_NonStreamingOutput(t *testing.T) {
+	sec := `=== RESPONSE ===
+Status: 200
+Content-Type: application/json
+
+{"id":"resp_ns","model":"gpt-5.3-codex","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"Quick check"}]},{"type":"function_call","call_id":"c1","name":"get_time","arguments":"{\"tz\":\"UTC\"}"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"All done."}]}],"usage":{"input_tokens":50,"output_tokens":20,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":70}}`
+	th, tx, tcs, errMsg, u := parseResponseSection(sec)
+	if errMsg != "" {
+		t.Fatalf("unexpected errMsg: %q", errMsg)
+	}
+	if th != "Quick check" || tx != "All done." {
+		t.Fatalf("th=%q tx=%q", th, tx)
+	}
+	if len(tcs) != 1 || tcs[0].Name != "get_time" {
+		t.Fatalf("tcs=%+v", tcs)
+	}
+	if u.PromptTokens != 50 || u.CompletionTokens != 20 || u.ThoughtTokens != 5 {
+		t.Fatalf("usage=%+v", u)
+	}
+}
+
 
 

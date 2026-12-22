@@ -609,14 +609,10 @@ func extractLogSummaryFast(path, id string, size int64, modTime time.Time) (LogS
 		populateSummaryFromContent(&sum, fullStr, fullStr)
 		populateSessionFingerprint(&sum, headers, reqBodyHead, fullStr)
 	} else {
-		// Read tail (last 64 KB) for RESPONSE, status, usage, modelVersion, response preview
-		tailSize := int64(64 * 1024)
-		if size < tailSize {
-			tailSize = size
-		}
-		tailBuf := make([]byte, tailSize)
-		_, _ = f.ReadAt(tailBuf, size-tailSize)
-		tailStr := string(tailBuf)
+		// Read tail for RESPONSE, status, usage, modelVersion, response preview.
+		// If === RESPONSE === is pushed past the last 64 KB (common in OpenAI Responses API where
+		// response.completed exceeds 64 KB), scan backwards to capture the full RESPONSE section.
+		tailStr := readResponseTailSection(f, size)
 
 		// Also locate === API REQUEST 1 === to capture Auth label & end of REQUEST BODY (where latest USER_REQUEST lives!)
 		hintOffset := int64(-1)
@@ -637,6 +633,68 @@ func extractLogSummaryFast(path, id string, size int64, modTime time.Time) (LogS
 		sum.IsError = true
 	}
 	return sum, nil
+}
+
+func readResponseTailSection(f *os.File, size int64) string {
+	const (
+		initialTail = int64(64 * 1024)
+		maxTailRead = int64(1024 * 1024) // 1 MB cap to keep fast-scan bounded
+		stepChunk   = int64(128 * 1024)
+	)
+	marker := []byte("=== RESPONSE ===")
+
+	tailSize := initialTail
+	if size < tailSize {
+		tailSize = size
+	}
+	tailBuf := make([]byte, tailSize)
+	nt, _ := f.ReadAt(tailBuf, size-tailSize)
+	if bytes.Contains(tailBuf[:nt], marker) || size <= initialTail {
+		return string(tailBuf[:nt])
+	}
+
+	// Scan backwards in 128 KB chunks (up to 1 MB from EOF) to locate === RESPONSE ===
+	minPos := size - maxTailRead
+	if minPos < 0 {
+		minPos = 0
+	}
+	searchEnd := size - tailSize + int64(len(marker))
+	if searchEnd > size {
+		searchEnd = size
+	}
+	buf := make([]byte, stepChunk+int64(len(marker)))
+	for searchEnd > minPos {
+		readStart := searchEnd - stepChunk
+		if readStart < minPos {
+			readStart = minPos
+		}
+		readLen := searchEnd - readStart
+		n, _ := f.ReadAt(buf[:readLen], readStart)
+		if n <= 0 {
+			break
+		}
+		if idx := bytes.LastIndex(buf[:n], marker); idx >= 0 {
+			respStart := readStart + int64(idx)
+			// Include up to 2 KB before === RESPONSE === so API RESPONSE Timestamp is also captured
+			winStart := respStart - 2048
+			if winStart < 0 {
+				winStart = 0
+			}
+			winLen := size - winStart
+			if winLen > maxTailRead {
+				winLen = maxTailRead
+			}
+			fullTail := make([]byte, winLen)
+			nf, _ := f.ReadAt(fullTail, winStart)
+			return string(fullTail[:nf])
+		}
+		if readStart == minPos {
+			break
+		}
+		searchEnd = readStart + int64(len(marker))
+	}
+
+	return string(tailBuf[:nt])
 }
 
 func findAroundAPIRequest(f *os.File, size int64, hintOffset int64) string {
@@ -749,7 +807,20 @@ func populateSummaryFromContent(sum *LogSummary, reqSearchArea string, tailArea 
 		sum.ServedModel = m[1]
 	}
 
-	_, respText, _, errMsg, usage := parseResponseSection(respSection)
+	// Fallback model lookup when large top-level "instructions" pushes "model" past the first 64 KB head buffer
+	if sum.Model == "" {
+		sum.Model = extractModelName(sum.URL, reqSearchArea)
+	}
+	if sum.Model == "" {
+		sum.Model = extractModelName(sum.URL, respSection)
+	}
+	if sum.ServedModel == "" && respSection != "" {
+		if m := reJSONModel.FindStringSubmatch(respSection); len(m) == 2 {
+			sum.ServedModel = m[1]
+		}
+	}
+
+	respThoughts, respText, respToolCalls, errMsg, usage := parseResponseSection(respSection)
 	sum.Usage = usage
 	previewCap := 160
 	if strings.Contains(respText, `"severity"`) {
@@ -759,6 +830,10 @@ func populateSummaryFromContent(sum *LogSummary, reqSearchArea string, tailArea 
 		sum.ResponsePreview = truncatePreview(errMsg, previewCap)
 	} else if respText != "" {
 		sum.ResponsePreview = truncatePreview(respText, previewCap)
+	} else if len(respToolCalls) > 0 {
+		sum.ResponsePreview = truncatePreview("[Tool Call] "+respToolCalls[0].Name, previewCap)
+	} else if respThoughts != "" {
+		sum.ResponsePreview = truncatePreview(respThoughts, previewCap)
 	}
 }
 
@@ -1123,6 +1198,7 @@ func parseRequestPayload(payload map[string]any) (turns []ConversationTurn, sysP
 	}
 
 	if rawMsgs, ok := payload["messages"].([]any); ok {
+		declaredTools = extractOpenAIToolNames(payload["tools"])
 		var sysParts []string
 		if sysPrompt != "" {
 			sysParts = append(sysParts, sysPrompt)
@@ -1209,24 +1285,103 @@ func parseRequestPayload(payload map[string]any) (turns []ConversationTurn, sysP
 		return
 	}
 
-	// 3. OpenAI Responses API: instructions + input
+	// 3. OpenAI Responses API: instructions + input + tools
+	declaredTools = extractOpenAIToolNames(payload["tools"])
+	var sysParts []string
 	if inst, _ := payload["instructions"].(string); inst != "" {
-		sysPrompt = inst
+		sysParts = append(sysParts, inst)
 	}
 	if inp, ok := payload["input"].(string); ok {
 		clean, meta := splitAntigravityTags(inp)
 		turns = append(turns, ConversationTurn{Role: "user", Text: clean, RawMeta: meta})
 	} else if inpArr, ok := payload["input"].([]any); ok {
 		for _, item := range inpArr {
-			if im, ok := item.(map[string]any); ok {
-				role, _ := im["role"].(string)
-				txt := extractFlexibleContent(im["content"])
-				clean, meta := splitAntigravityTags(txt)
-				turns = append(turns, ConversationTurn{Role: normalizeRole(role), Text: clean, RawMeta: meta})
+			im, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			turn, sysText, valid := parseResponsesInputItem(im)
+			if sysText != "" {
+				sysParts = append(sysParts, sysText)
+				continue
+			}
+			if valid {
+				turns = append(turns, turn)
 			}
 		}
 	}
+	sysPrompt = strings.Join(sysParts, "\n\n")
 	return
+}
+
+func extractOpenAIToolNames(raw any) []string {
+	rawTools, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	var out []string
+	for _, tItem := range rawTools {
+		tm, _ := tItem.(map[string]any)
+		if tm == nil {
+			continue
+		}
+		if name, _ := tm["name"].(string); name != "" {
+			out = append(out, name)
+		} else if fn, okFn := tm["function"].(map[string]any); okFn {
+			if name, _ := fn["name"].(string); name != "" {
+				out = append(out, name)
+			}
+		}
+	}
+	return out
+}
+
+func parseResponsesInputItem(im map[string]any) (turn ConversationTurn, sysText string, ok bool) {
+	itemType, _ := im["type"].(string)
+	switch itemType {
+	case "function_call":
+		callID, _ := im["call_id"].(string)
+		if callID == "" {
+			callID, _ = im["id"].(string)
+		}
+		name, _ := im["name"].(string)
+		args, _ := im["arguments"].(string)
+		return ConversationTurn{
+			Role:      "model",
+			ToolCalls: []ToolCallItem{{ID: callID, Name: name, Args: prettyJSONIfValid(args)}},
+		}, "", true
+	case "function_call_output":
+		callID, _ := im["call_id"].(string)
+		name, _ := im["name"].(string)
+		if name == "" {
+			name = callID
+		}
+		return ConversationTurn{
+			Role:        "tool",
+			ToolResults: []ToolResultItem{{Name: name, Output: extractFlexibleContent(im["output"])}},
+		}, "", true
+	case "reasoning":
+		th := extractFlexibleContent(im["summary"])
+		if th == "" {
+			th = extractFlexibleContent(im["content"])
+		}
+		if strings.TrimSpace(th) == "" {
+			return ConversationTurn{}, "", false
+		}
+		return ConversationTurn{Role: "model", Thoughts: th}, "", true
+	}
+
+	role, _ := im["role"].(string)
+	roleLower := strings.ToLower(strings.TrimSpace(role))
+	txt := extractFlexibleContent(im["content"])
+	if roleLower == "system" || roleLower == "developer" {
+		return ConversationTurn{}, txt, false
+	}
+	if roleLower == "" && txt == "" {
+		return ConversationTurn{}, "", false
+	}
+	clean, meta := splitAntigravityTags(txt)
+	return ConversationTurn{Role: normalizeRole(role), Text: clean, RawMeta: meta}, "", true
 }
 
 func parseGeminiTurn(role string, rawParts any) ConversationTurn {
@@ -1309,6 +1464,9 @@ func parseResponseSection(section string) (thoughts string, text string, toolCal
 		var thoughtBuf, textBuf strings.Builder
 		openAIToolArgs := make(map[int]*ToolCallItem)
 		var openAIToolOrder []int
+		respToolByID := make(map[string]*ToolCallItem)
+		var respToolOrder []string
+		var completedOutput []any
 
 		for _, line := range strings.Split(body, "\n") {
 			line = strings.TrimSpace(line)
@@ -1323,9 +1481,95 @@ func parseResponseSection(section string) (thoughts string, text string, toolCal
 			if json.Unmarshal([]byte(payloadStr), &chunk) != nil {
 				continue
 			}
-			// Unwrap Antigravity upstream envelope {"response": {...}} if present
+			evtType, _ := chunk["type"].(string)
+
+			// OpenAI Responses API SSE events (must run before unwrapping chunk["response"])
+			switch evtType {
+			case "response.output_text.delta":
+				if d, ok := chunk["delta"].(string); ok && d != "" {
+					textBuf.WriteString(d)
+				}
+				continue
+			case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+				if d, ok := chunk["delta"].(string); ok && d != "" {
+					thoughtBuf.WriteString(d)
+				}
+				continue
+			case "response.output_item.added":
+				if item, ok := chunk["item"].(map[string]any); ok && item["type"] == "function_call" {
+					key, _ := item["id"].(string)
+					callID, _ := item["call_id"].(string)
+					if key == "" {
+						key = callID
+					}
+					if key != "" {
+						tc, exists := respToolByID[key]
+						if !exists {
+							tc = &ToolCallItem{ID: callID}
+							respToolByID[key] = tc
+							respToolOrder = append(respToolOrder, key)
+						}
+						if callID != "" {
+							tc.ID = callID
+						}
+						if name, _ := item["name"].(string); name != "" {
+							tc.Name = name
+						}
+						if args, _ := item["arguments"].(string); args != "" && tc.Args == "" {
+							tc.Args = args
+						}
+					}
+				}
+				continue
+			case "response.function_call_arguments.delta":
+				if key, _ := chunk["item_id"].(string); key != "" {
+					if d, ok := chunk["delta"].(string); ok && d != "" {
+						tc, exists := respToolByID[key]
+						if !exists {
+							tc = &ToolCallItem{}
+							respToolByID[key] = tc
+							respToolOrder = append(respToolOrder, key)
+						}
+						tc.Args += d
+					}
+				}
+				continue
+			case "response.output_item.done":
+				if item, ok := chunk["item"].(map[string]any); ok && item["type"] == "function_call" {
+					key, _ := item["id"].(string)
+					callID, _ := item["call_id"].(string)
+					if key == "" {
+						key = callID
+					}
+					if key != "" {
+						tc, exists := respToolByID[key]
+						if !exists {
+							tc = &ToolCallItem{ID: callID}
+							respToolByID[key] = tc
+							respToolOrder = append(respToolOrder, key)
+						}
+						if callID != "" {
+							tc.ID = callID
+						}
+						if name, _ := item["name"].(string); name != "" {
+							tc.Name = name
+						}
+						if args, _ := item["arguments"].(string); args != "" {
+							tc.Args = args
+						}
+					}
+				}
+				continue
+			}
+
+			// Unwrap Antigravity upstream envelope or Responses API {"response": {...}} if present
 			if inner, ok := chunk["response"].(map[string]any); ok {
 				chunk = inner
+				if evtType == "response.completed" {
+					if outArr, okOut := inner["output"].([]any); okOut {
+						completedOutput = outArr
+					}
+				}
 			}
 			extractUsageFromMap(chunk, &usage)
 
@@ -1419,8 +1663,17 @@ func parseResponseSection(section string) (thoughts string, text string, toolCal
 			it.Args = prettyJSONIfValid(it.Args)
 			toolCalls = append(toolCalls, *it)
 		}
+		for _, key := range respToolOrder {
+			it := respToolByID[key]
+			it.Args = prettyJSONIfValid(it.Args)
+			toolCalls = append(toolCalls, *it)
+		}
 		thoughts = thoughtBuf.String()
 		text = textBuf.String()
+		// Fallback to response.completed output[] when delta events were omitted or truncated
+		if len(completedOutput) > 0 && text == "" && thoughts == "" && len(toolCalls) == 0 {
+			thoughts, text, toolCalls = parseResponsesOutputArray(completedOutput)
+		}
 		return
 	}
 
@@ -1482,6 +1735,11 @@ func parseResponseSection(section string) (thoughts string, text string, toolCal
 		}
 	}
 
+	if outputArr, ok := obj["output"].([]any); ok {
+		thoughts, text, toolCalls = parseResponsesOutputArray(outputArr)
+		return
+	}
+
 	if contentArr, ok := obj["content"].([]any); ok {
 		var tParts, thParts []string
 		for _, b := range contentArr {
@@ -1505,6 +1763,41 @@ func parseResponseSection(section string) (thoughts string, text string, toolCal
 		thoughts = strings.Join(thParts, "\n")
 		text = strings.Join(tParts, "\n")
 	}
+	return
+}
+
+func parseResponsesOutputArray(outputArr []any) (thoughts string, text string, toolCalls []ToolCallItem) {
+	var thParts, tParts []string
+	for _, item := range outputArr {
+		im, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		switch im["type"] {
+		case "reasoning":
+			th := extractFlexibleContent(im["summary"])
+			if th == "" {
+				th = extractFlexibleContent(im["content"])
+			}
+			if th != "" {
+				thParts = append(thParts, th)
+			}
+		case "function_call":
+			callID, _ := im["call_id"].(string)
+			if callID == "" {
+				callID, _ = im["id"].(string)
+			}
+			name, _ := im["name"].(string)
+			args, _ := im["arguments"].(string)
+			toolCalls = append(toolCalls, ToolCallItem{ID: callID, Name: name, Args: prettyJSONIfValid(args)})
+		case "message":
+			if tx := extractFlexibleContent(im["content"]); tx != "" {
+				tParts = append(tParts, tx)
+			}
+		}
+	}
+	thoughts = strings.Join(thParts, "\n")
+	text = strings.Join(tParts, "\n")
 	return
 }
 
@@ -1538,6 +1831,13 @@ func extractUsageFromMap(m map[string]any, u *TokenUsage) {
 		}
 		if v, ok := toInt(uo["total_tokens"]); ok && v > 0 {
 			u.TotalTokens = v
+		}
+		for _, detailKey := range []string{"output_tokens_details", "completion_tokens_details"} {
+			if det, okD := uo[detailKey].(map[string]any); okD {
+				if v, okR := toInt(det["reasoning_tokens"]); okR && v > 0 {
+					u.ThoughtTokens = v
+				}
+			}
 		}
 	}
 	if u.TotalTokens == 0 && (u.PromptTokens > 0 || u.CompletionTokens > 0) {
