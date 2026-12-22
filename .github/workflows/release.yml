@@ -29,7 +29,11 @@ jobs:
           - goos: darwin
             goarch: arm64
             ext: .dylib
-            runner: macos-latest
+            runner: macos-15-intel
+            cc: clang
+            cgo_cflags: "-arch arm64"
+            cgo_ldflags: "-arch arm64"
+            cross_darwin_arm64: true
           - goos: windows
             goarch: amd64
             ext: .dll
@@ -67,7 +71,7 @@ jobs:
           /tmp/llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64/bin/aarch64-w64-mingw32-gcc --version
 
       - name: Run unit tests
-        if: ${{ !matrix.cross_windows_arm64 }}
+        if: ${{ !matrix.cross_windows_arm64 && !matrix.cross_darwin_arm64 }}
         run: go test -v ./...
 
       - name: Build & package c-shared plugin library
@@ -77,6 +81,8 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           CC: ${{ matrix.cc }}
+          CGO_CFLAGS: ${{ matrix.cgo_cflags }}
+          CGO_LDFLAGS: ${{ matrix.cgo_ldflags }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           LIB_NAME="request-viewer${{ matrix.ext }}"
