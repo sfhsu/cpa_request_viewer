@@ -1000,24 +1000,35 @@ func BuildSessionDetail(logsDir, sessionID string) (*SessionDetail, error) {
 		return out
 	}
 
-	findTargetBucket := func(list []cand) *sessionBucket {
-		sums := extractCandSummaries(list)
-		for _, b := range buildSessionBuckets(sums) {
-			if b.sessionID == sessionID {
-				return b
-			}
-		}
-		return nil
-	}
-
 	// Fast path: locate the anchor log file from sessionID and only inspect files within its time window [-1h, +6h].
 	// This avoids scanning thousands of unrelated historical logs on first click.
 	anchorID := sessionID
+	isTaskID := strings.HasPrefix(sessionID, "task:")
 	for _, pref := range []string{"task:", "rater:", "single:"} {
 		if strings.HasPrefix(anchorID, pref) {
 			anchorID = strings.TrimPrefix(anchorID, pref)
 			break
 		}
+	}
+
+	findTargetBucket := func(list []cand) *sessionBucket {
+		sums := extractCandSummaries(list)
+		buckets := buildSessionBuckets(sums)
+		for _, b := range buckets {
+			if b.sessionID == sessionID {
+				return b
+			}
+		}
+		if isTaskID && anchorID != "" {
+			for _, b := range buckets {
+				for _, m := range b.mainLogs {
+					if m.ID == anchorID {
+						return b
+					}
+				}
+			}
+		}
+		return nil
 	}
 
 	var target *sessionBucket
@@ -1032,6 +1043,9 @@ func BuildSessionDetail(logsDir, sessionID string) (*SessionDetail, error) {
 				}
 			}
 			target = findTargetBucket(scoped)
+			if target != nil && len(target.mainLogs) > 0 && target.mainLogs[0].IsAutoStep {
+				target = nil
+			}
 			break
 		}
 	}

@@ -544,7 +544,91 @@ func ListLogSummariesAt(logsDir string, filter LogFilter, now time.Time) (*LogLi
 	}
 	sort.Strings(models)
 
-	sessions, sessionTotal := GroupAndFilterSessions(allSummaries, filter, limit)
+	sessionSummaries := allSummaries
+	if truncatedByScan {
+		type boundaryHead struct {
+			sum LogSummary
+		}
+		earliestByConv := make(map[string]boundaryHead)
+		for _, s := range allSummaries {
+			if s.IsSafetyRater || s.SessionKey == "" {
+				continue
+			}
+			cur, ok := earliestByConv[s.SessionKey]
+			if !ok || s.Timestamp < cur.sum.Timestamp || (s.Timestamp == cur.sum.Timestamp && s.ID < cur.sum.ID) {
+				earliestByConv[s.SessionKey] = boundaryHead{sum: s}
+			}
+		}
+
+		needBackfill := make(map[string]time.Time)
+		for sk, head := range earliestByConv {
+			if head.sum.IsAutoStep {
+				needBackfill[sk] = parseSummaryTime(head.sum.Timestamp)
+			}
+		}
+
+		if len(needBackfill) > 0 {
+			sessionSummaries = make([]LogSummary, len(allSummaries), len(allSummaries)+16)
+			copy(sessionSummaries, allSummaries)
+
+			backfillHardCap := len(candidates)
+			if backfillHardCap > 5000 {
+				backfillHardCap = 5000
+			}
+			const chunkSize = 128
+
+			for cursor := maxScan; cursor < backfillHardCap && len(needBackfill) > 0; cursor += chunkSize {
+				chunkEnd := cursor + chunkSize
+				if chunkEnd > backfillHardCap {
+					chunkEnd = backfillHardCap
+				}
+				chunkN := chunkEnd - cursor
+				chunkSums := make([]LogSummary, chunkN)
+				chunkOK := make([]bool, chunkN)
+				for i := 0; i < chunkN; i++ {
+					c := candidates[cursor+i]
+					if s, errS := getCachedOrExtractSummary(c.path, c.id, c.size, c.modTime); errS == nil {
+						chunkSums[i] = s
+						chunkOK[i] = true
+					}
+				}
+
+				for i := 0; i < chunkN && len(needBackfill) > 0; i++ {
+					if !chunkOK[i] {
+						continue
+					}
+					s := chunkSums[i]
+					if s.IsSafetyRater || s.SessionKey == "" {
+						continue
+					}
+					earliest, needed := needBackfill[s.SessionKey]
+					if !needed {
+						continue
+					}
+					tS := parseSummaryTime(s.Timestamp)
+					if !tS.IsZero() && !earliest.IsZero() && earliest.Sub(tS) > 2*time.Hour {
+						delete(needBackfill, s.SessionKey)
+						continue
+					}
+					sessionSummaries = append(sessionSummaries, s)
+					if !s.IsAutoStep {
+						delete(needBackfill, s.SessionKey)
+					} else if !tS.IsZero() && (earliest.IsZero() || tS.Before(earliest)) {
+						needBackfill[s.SessionKey] = tS
+					}
+				}
+
+				oldestChunkMod := candidates[chunkEnd-1].modTime
+				for sk, earliest := range needBackfill {
+					if !earliest.IsZero() && oldestChunkMod.Before(earliest.Add(-3*time.Hour)) {
+						delete(needBackfill, sk)
+					}
+				}
+			}
+		}
+	}
+
+	sessions, sessionTotal := GroupAndFilterSessions(sessionSummaries, filter, limit)
 	hasMore := truncatedByScan || sessionTotal > len(sessions) || total > len(matched)
 
 	return &LogListResponse{

@@ -2729,6 +2729,14 @@
     }
   }
 
+  function extractSessionAnchorId(sid) {
+    if (!sid) return '';
+    for (const pref of ['task:', 'rater:', 'single:']) {
+      if (sid.startsWith(pref)) return sid.slice(pref.length);
+    }
+    return sid;
+  }
+
   function handleLiveLogAdded(msg) {
     const item = msg.item;
     if (!item || !item.id) return;
@@ -2752,6 +2760,15 @@
         return true;
       });
       currentSessions = [msg.session, ...otherSess].slice(0, pageLimit);
+      const selAnchor = extractSessionAnchorId(selectedSessionId);
+      const absorbedSelected = selectedSessionId && (
+        prunedSessionIds.has(selectedSessionId) ||
+        (selectedSessionId !== msg.session.sessionId && selAnchor && incomingLogIds.has(selAnchor))
+      );
+      if (absorbedSelected) {
+        selectedSessionId = msg.session.sessionId;
+        unreadNewSessions.delete(msg.session.sessionId);
+      }
       // Remove any stale temporary DOM card absorbed into the merged session
       if (prunedSessionIds.size > 0) {
         reqListEl.querySelectorAll('.req-item[data-session-id]').forEach(el => {
@@ -3303,6 +3320,18 @@
     try {
       const s = await requestSessionData(sessionId);
       if (selectedSessionId !== sessionId || viewMode !== 'merged') return;
+      if (s.sessionId && s.sessionId !== sessionId) {
+        selectedSessionId = s.sessionId;
+        unreadNewSessions.delete(s.sessionId);
+        const idx = currentSessions.findIndex(item => item.sessionId === sessionId);
+        if (idx >= 0) currentSessions[idx].sessionId = s.sessionId;
+        reqListEl.querySelectorAll('.req-item[data-session-id]').forEach(el => {
+          if (el.dataset.sessionId === sessionId) {
+            el.dataset.sessionId = s.sessionId;
+          }
+          el.classList.toggle('selected', el.dataset.sessionId === s.sessionId);
+        });
+      }
       activeSessionDetail = s;
 
       const tl = s.timeline || [];
@@ -3455,7 +3484,11 @@
     liveAppendInFlight = true;
     try {
       const updated = await requestSessionData(sessionId);
-      if (selectedSessionId !== sessionId || viewMode !== 'merged') return;
+      const canonicalId = updated.sessionId || sessionId;
+      if ((selectedSessionId !== sessionId && selectedSessionId !== canonicalId) || viewMode !== 'merged') return;
+      if (canonicalId !== selectedSessionId) {
+        selectedSessionId = canonicalId;
+      }
       const scrollEl = document.getElementById('sessionScroll');
       const tlContainer = document.getElementById('timelineContainer');
       if (!scrollEl || !tlContainer) return;

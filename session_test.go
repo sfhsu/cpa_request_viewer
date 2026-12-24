@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -372,4 +373,160 @@ func TestRealLogsSessionMergeIfPresent(t *testing.T) {
 		}
 	}
 	t.Logf("Verified all %d task cards in real logs preserve their initial user request!", checked)
+}
+
+func makeResponsesManualLog(ts time.Time, cacheKey, prompt string) string {
+	return fmt.Sprintf(`=== REQUEST INFO ===
+URL: /v1/responses
+Method: POST
+Timestamp: %s
+
+=== HEADERS ===
+X-Api-Key: sk-test1234567890
+X-Forwarded-For: 203.0.113.10
+
+=== REQUEST BODY ===
+{"input":[{"role":"user","content":[{"type":"input_text","text":%q}]}],"model":"gpt-5.4","prompt_cache_key":%q,"stream":true}
+
+=== API RESPONSE 1 ===
+Timestamp: %s
+Status: 200
+
+=== RESPONSE ===
+Status: 200
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_manual","model":"gpt-5.4","status":"completed","output":[{"type":"function_call","call_id":"call_1","name":"run_command","arguments":"{\"cmd\":\"echo hi\"}"}],"usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120}}}
+`, ts.Format(time.RFC3339Nano), prompt, cacheKey, ts.Add(500*time.Millisecond).Format(time.RFC3339Nano))
+}
+
+func makeResponsesAutoLog(ts time.Time, cacheKey string, step int) string {
+	return fmt.Sprintf(`=== REQUEST INFO ===
+URL: /v1/responses
+Method: POST
+Timestamp: %s
+
+=== HEADERS ===
+X-Api-Key: sk-test1234567890
+X-Forwarded-For: 203.0.113.10
+
+=== REQUEST BODY ===
+{"input":[{"role":"user","content":[{"type":"input_text","text":"initial prompt"}]},{"type":"function_call","call_id":"call_%d","name":"run_command","arguments":"{}"},{"type":"function_call_output","call_id":"call_%d","output":"ok"}],"model":"gpt-5.4","prompt_cache_key":%q,"stream":true}
+
+=== API RESPONSE 1 ===
+Timestamp: %s
+Status: 200
+
+=== RESPONSE ===
+Status: 200
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_auto_%d","model":"gpt-5.4","status":"completed","output":[{"type":"function_call","call_id":"call_%d","name":"run_command","arguments":"{}"}],"usage":{"input_tokens":120,"output_tokens":15,"total_tokens":135}}}
+`, ts.Format(time.RFC3339Nano), step, step, cacheKey, ts.Add(500*time.Millisecond).Format(time.RFC3339Nano), step, step+1)
+}
+
+func TestMidTaskScanBoundaryBackfillAndDetailRecovery(t *testing.T) {
+	dir := t.TempDir()
+	base := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	cacheKey := "conv-issue3-301steps"
+
+	firstID := "v1-responses-0000"
+	writeMockLogFile(t, dir, firstID, base, makeResponsesManualLog(base, cacheKey, "Run long task"))
+
+	for i := 1; i <= 300; i++ {
+		ts := base.Add(time.Duration(i) * 5 * time.Second)
+		id := fmt.Sprintf("v1-responses-%04d", i)
+		writeMockLogFile(t, dir, id, ts, makeResponsesAutoLog(ts, cacheKey, i))
+	}
+
+	now := base.Add(40 * time.Minute)
+	resp50, err := ListLogSummariesAt(dir, LogFilter{Limit: 50}, now)
+	if err != nil {
+		t.Fatalf("ListLogSummariesAt(limit=50) failed: %v", err)
+	}
+	resp100, err := ListLogSummariesAt(dir, LogFilter{Limit: 100}, now)
+	if err != nil {
+		t.Fatalf("ListLogSummariesAt(limit=100) failed: %v", err)
+	}
+
+	if len(resp50.Sessions) != 1 || len(resp100.Sessions) != 1 {
+		t.Fatalf("expected 1 session in both limit=50 and limit=100, got %d and %d", len(resp50.Sessions), len(resp100.Sessions))
+	}
+	wantID := "task:" + firstID
+	if resp50.Sessions[0].SessionID != wantID {
+		t.Fatalf("limit=50 SessionID = %q, want %q", resp50.Sessions[0].SessionID, wantID)
+	}
+	if resp100.Sessions[0].SessionID != wantID {
+		t.Fatalf("limit=100 SessionID = %q, want %q", resp100.Sessions[0].SessionID, wantID)
+	}
+	if resp50.Sessions[0].StepCount != 301 || resp100.Sessions[0].StepCount != 301 {
+		t.Fatalf("expected StepCount=301 in both, got %d and %d", resp50.Sessions[0].StepCount, resp100.Sessions[0].StepCount)
+	}
+
+	det, err := BuildSessionDetail(dir, resp50.Sessions[0].SessionID)
+	if err != nil {
+		t.Fatalf("BuildSessionDetail failed: %v", err)
+	}
+	if det.SessionID != wantID || det.StepCount != 301 {
+		t.Fatalf("detail mismatch: got id=%q steps=%d, want id=%q steps=301", det.SessionID, det.StepCount, wantID)
+	}
+
+	// Append 1 more continuation (302nd log) so the scan boundary shifts and verify stability.
+	ts301 := base.Add(301 * 5 * time.Second)
+	writeMockLogFile(t, dir, "v1-responses-0301", ts301, makeResponsesAutoLog(ts301, cacheKey, 301))
+
+	resp50After, err := ListLogSummariesAt(dir, LogFilter{Limit: 50}, now.Add(10*time.Second))
+	if err != nil {
+		t.Fatalf("ListLogSummariesAt after append failed: %v", err)
+	}
+	if len(resp50After.Sessions) != 1 || resp50After.Sessions[0].SessionID != wantID || resp50After.Sessions[0].StepCount != 302 {
+		t.Fatalf("after append: got %+v, want id=%q steps=302", resp50After.Sessions, wantID)
+	}
+	detAfter, err := BuildSessionDetail(dir, resp50After.Sessions[0].SessionID)
+	if err != nil {
+		t.Fatalf("BuildSessionDetail after append failed: %v", err)
+	}
+	if detAfter.SessionID != wantID || detAfter.StepCount != 302 {
+		t.Fatalf("detail after append mismatch: got id=%q steps=%d, want id=%q steps=302", detAfter.SessionID, detAfter.StepCount, wantID)
+	}
+}
+
+func TestBuildSessionDetail_AnchorFallbackCanonicalID(t *testing.T) {
+	dir := t.TempDir()
+	base := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	cacheKey := "conv-shared-key"
+
+	t1Manual := "v1-responses-t1-000"
+	t1Auto1 := "v1-responses-t1-001"
+	t1Auto2 := "v1-responses-t1-002"
+	writeMockLogFile(t, dir, t1Manual, base, makeResponsesManualLog(base, cacheKey, "First manual task"))
+	writeMockLogFile(t, dir, t1Auto1, base.Add(10*time.Second), makeResponsesAutoLog(base.Add(10*time.Second), cacheKey, 1))
+	writeMockLogFile(t, dir, t1Auto2, base.Add(20*time.Second), makeResponsesAutoLog(base.Add(20*time.Second), cacheKey, 2))
+
+	t2Manual := "v1-responses-t2-000"
+	t2Auto1 := "v1-responses-t2-001"
+	t2Auto2 := "v1-responses-t2-002"
+	writeMockLogFile(t, dir, t2Manual, base.Add(2*time.Minute), makeResponsesManualLog(base.Add(2*time.Minute), cacheKey, "Second manual task"))
+	writeMockLogFile(t, dir, t2Auto1, base.Add(2*time.Minute+10*time.Second), makeResponsesAutoLog(base.Add(2*time.Minute+10*time.Second), cacheKey, 3))
+	writeMockLogFile(t, dir, t2Auto2, base.Add(2*time.Minute+20*time.Second), makeResponsesAutoLog(base.Add(2*time.Minute+20*time.Second), cacheKey, 4))
+
+	det1, err := BuildSessionDetail(dir, "task:"+t1Auto2)
+	if err != nil {
+		t.Fatalf("BuildSessionDetail(task:%s) failed: %v", t1Auto2, err)
+	}
+	if det1.SessionID != "task:"+t1Manual {
+		t.Fatalf("task 1 anchor resolved to %q, want %q", det1.SessionID, "task:"+t1Manual)
+	}
+
+	det2, err := BuildSessionDetail(dir, "task:"+t2Auto2)
+	if err != nil {
+		t.Fatalf("BuildSessionDetail(task:%s) failed: %v", t2Auto2, err)
+	}
+	if det2.SessionID != "task:"+t2Manual {
+		t.Fatalf("task 2 anchor resolved to %q, want %q", det2.SessionID, "task:"+t2Manual)
+	}
+
+	if _, err := BuildSessionDetail(dir, "task:nonexistent-log-id"); err == nil || !strings.Contains(err.Error(), "session not found") {
+		t.Fatalf("expected session not found for missing anchor, got %v", err)
+	}
 }
