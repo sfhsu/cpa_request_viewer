@@ -1258,10 +1258,13 @@
       qLiveTitle: 'Live OAuth Account Quotas:',
       qLiveRefresh: 'Refresh',
       qLiveLoading: 'Syncing live quota...',
+      qLiveError: 'Live quota sync failed: {err}',
+      qLiveEmpty: 'No active OAuth accounts detected',
+      qLiveUpdated: 'updated {t}',
       qResetIn: 'resets {t}',
       qLogTrafficTitle: 'Local Log Traffic:',
       qApiKeyRow: '5h: {r5} · 7d: {r7}',
-      qLiveNote: 'Bars reflect real used % from active OAuth accounts (cached 3m). API-key & self-hosted models are tracked separately in local log traffic.',
+      qLiveNote: 'Bars reflect real used % from active OAuth accounts (auto-refreshes every 30s on activity or reset). API-key & self-hosted models are tracked separately in local log traffic.',
       qBadgeOAuth: 'OAuth',
       qBadgeApiKey: 'API Key',
       qBoxTitle: 'Expand 5-hour and 7-day quota details',
@@ -1411,10 +1414,13 @@
       qLiveTitle: '各 OAuth 帳號即時真實配額：',
       qLiveRefresh: '刷新',
       qLiveLoading: '同步帳號真實配額中...',
+      qLiveError: '即時配額同步失敗：{err}',
+      qLiveEmpty: '未偵測到啟用中的 OAuth 帳號',
+      qLiveUpdated: '更新於 {t}',
       qResetIn: '{t} 後重置',
       qLogTrafficTitle: '本地日誌流量統計：',
       qApiKeyRow: '5h: {r5}筆 · 週: {r7}筆',
-      qLiveNote: '進度條顯示啟用中 OAuth 帳號之官方真實已用比例（快取 3 分鐘）；API Key 與自架模型獨立統計於下方日誌流量，不混入 OAuth 額度。',
+      qLiveNote: '進度條顯示啟用中 OAuth 帳號之官方真實已用比例（30 秒內快取，請求活動或到達重置時間會自動刷新）；API Key 與自架模型獨立統計於下方日誌流量。',
       qBadgeOAuth: 'OAuth',
       qBadgeApiKey: 'API Key',
       qBoxTitle: '點擊展開 5 小時與 7 天週額度明細',
@@ -1564,10 +1570,13 @@
       qLiveTitle: '各 OAuth 账号实时真实配额：',
       qLiveRefresh: '刷新',
       qLiveLoading: '同步账号真实配额中...',
+      qLiveError: '实时配额同步失败：{err}',
+      qLiveEmpty: '未检测到启用中的 OAuth 账号',
+      qLiveUpdated: '更新于 {t}',
       qResetIn: '{t} 后重置',
       qLogTrafficTitle: '本地日志流量统计：',
       qApiKeyRow: '5h: {r5}条 · 周: {r7}条',
-      qLiveNote: '进度条显示启用中 OAuth 账号的官方真实已用比例（缓存 3 分钟）；API Key 与自建模型独立统计于下方日志流量，不混入 OAuth 额度。',
+      qLiveNote: '进度条显示启用中 OAuth 账号的官方真实已用比例（30 秒内缓存，请求活动或到达重置时间会自动刷新）；API Key 与自建模型独立统计于下方日志流量。',
       qBadgeOAuth: 'OAuth',
       qBadgeApiKey: 'API Key',
       qBoxTitle: '点击展开 5 小时与 7 天周额度明细',
@@ -2189,22 +2198,114 @@
   } catch (_) {}
 
   let lastQuotaData = null;
-  let liveQuotaState = { loading: false, fetchedAt: 0, accounts: [], error: '' };
-  const LIVE_QUOTA_TTL_MS = 180000;
+  let liveQuotaState = { loading: false, fetchedAt: 0, accounts: [], error: '', hasAuthAccounts: 0, nextResetMs: 0 };
+  const LIVE_QUOTA_TTL_MS = 30000;
   const ANTIGRAVITY_QUOTA_URLS = [
     'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary',
     'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary',
     'https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary'
   ];
+  const ANTIGRAVITY_MODELS_URLS = [
+    'https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels',
+    'https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels'
+  ];
+
+  function normalizeQuotaFraction(value) {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return Math.max(0, Math.min(1, value));
+    }
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (!trimmed) return null;
+      if (trimmed.endsWith('%')) {
+        const parsed = Number(trimmed.slice(0, -1));
+        return Number.isFinite(parsed) ? Math.max(0, Math.min(1, parsed / 100)) : null;
+      }
+      const parsed = Number(trimmed);
+      return Number.isFinite(parsed) ? Math.max(0, Math.min(1, parsed)) : null;
+    }
+    return null;
+  }
+
+  function normalizePercentValue(value) {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return Math.max(0, Math.min(100, value));
+    }
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (!trimmed) return null;
+      const numStr = trimmed.endsWith('%') ? trimmed.slice(0, -1) : trimmed;
+      const parsed = Number(numStr);
+      return Number.isFinite(parsed) ? Math.max(0, Math.min(100, parsed)) : null;
+    }
+    return null;
+  }
+
+  function isDisabledAuthFile(fileObj) {
+    if (!fileObj) return true;
+    const d = fileObj.disabled;
+    if (d === true || d === 1 || String(d).trim().toLowerCase() === 'true') return true;
+    return fileObj.unavailable === true;
+  }
+
+  function parseIdTokenPayload(val) {
+    if (!val) return null;
+    if (typeof val === 'object' && !Array.isArray(val)) return val;
+    if (typeof val !== 'string') return null;
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch (_) {}
+    const parts = trimmed.split('.');
+    if (parts.length < 2) return null;
+    try {
+      const norm = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+      const padded = norm.padEnd(Math.ceil(norm.length / 4) * 4, '=');
+      const decoded = atob(padded);
+      const parsed = JSON.parse(decoded);
+      return (parsed && typeof parsed === 'object') ? parsed : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function resolveCodexChatgptAccountId(fileObj) {
+    const meta = fileObj?.metadata && typeof fileObj.metadata === 'object' ? fileObj.metadata : null;
+    const attrs = fileObj?.attributes && typeof fileObj.attributes === 'object' ? fileObj.attributes : null;
+    const direct = [
+      fileObj?.chatgpt_account_id, fileObj?.chatgptAccountId,
+      meta?.chatgpt_account_id, meta?.chatgptAccountId,
+      attrs?.chatgpt_account_id, attrs?.chatgptAccountId
+    ];
+    for (const c of direct) {
+      if (typeof c === 'string' && c.trim()) return c.trim();
+    }
+    for (const tok of [fileObj?.id_token, meta?.id_token, attrs?.id_token]) {
+      const payload = parseIdTokenPayload(tok);
+      if (!payload) continue;
+      const nested = payload['https://api.openai.com/auth'];
+      const id = nested?.chatgpt_account_id ?? nested?.chatgptAccountId ?? payload.chatgpt_account_id ?? payload.chatgptAccountId;
+      if (typeof id === 'string' && id.trim()) return id.trim();
+    }
+    return '';
+  }
+
+  function parseResetMs(isoOrSec) {
+    if (!isoOrSec) return NaN;
+    if (typeof isoOrSec === 'number') {
+      return isoOrSec > 1e12 ? isoOrSec : isoOrSec * 1000;
+    }
+    const n = Number(isoOrSec);
+    if (Number.isFinite(n) && String(isoOrSec).trim() !== '') {
+      return n > 1e12 ? n : n * 1000;
+    }
+    return Date.parse(String(isoOrSec));
+  }
 
   function fmtResetCountdown(isoOrSec) {
-    if (!isoOrSec) return '';
-    let targetMs = NaN;
-    if (typeof isoOrSec === 'number') {
-      targetMs = isoOrSec > 1e12 ? isoOrSec : isoOrSec * 1000;
-    } else {
-      targetMs = Date.parse(String(isoOrSec));
-    }
+    const targetMs = parseResetMs(isoOrSec);
     if (Number.isNaN(targetMs)) return '';
     const diffMs = targetMs - Date.now();
     if (diffMs <= 0) return '<1m';
@@ -2259,32 +2360,113 @@
       });
       if (!res.ok) return '';
       const parsed = await res.json();
-      return String(parsed?.project_id || parsed?.projectId || '').trim();
+      return String(
+        parsed?.project_id || parsed?.projectId ||
+        parsed?.installed?.project_id || parsed?.installed?.projectId ||
+        parsed?.web?.project_id || parsed?.web?.projectId || ''
+      ).trim();
     } catch (_) {
       return '';
     }
   }
 
-  function parseAntigravityQuotaBody(body) {
-    const groups = Array.isArray(body?.groups) ? body.groups : [];
-    let used5h = null, reset5h = '';
-    let used7d = null, reset7d = '';
-    for (const g of groups) {
-      const buckets = Array.isArray(g?.buckets) ? g.buckets : [];
-      for (const b of buckets) {
-        const rem = b?.remainingFraction ?? b?.remaining_fraction;
-        if (typeof rem !== 'number' || !Number.isFinite(rem)) continue;
+  function classifyAntigravityWindow(b) {
+    const tag = `${b?.window || ''} ${b?.displayName || b?.display_name || ''} ${b?.bucketId || b?.bucket_id || ''}`.toLowerCase();
+    if (tag.includes('five') || tag.includes('5h') || tag.includes('5_hour') || tag.includes('5-hour') || tag.includes('5 hour')) {
+      return '5h';
+    }
+    if (tag.includes('week') || tag.includes('7d') || tag.includes('seven')) {
+      return '7d';
+    }
+    return 'other';
+  }
+
+  function parseAntigravityQuotaGroups(body) {
+    const rawGroups = Array.isArray(body?.groups) ? body.groups : [];
+    const out = [];
+    for (let gi = 0; gi < rawGroups.length; gi++) {
+      const g = rawGroups[gi];
+      const label = String(g?.displayName || g?.display_name || `Quota Group ${gi + 1}`).trim();
+      const id = label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || `quota-group-${gi + 1}`;
+      const rawBuckets = Array.isArray(g?.buckets) ? g.buckets : [];
+      const buckets = [];
+      for (let bi = 0; bi < rawBuckets.length; bi++) {
+        const b = rawBuckets[bi];
+        const rem = normalizeQuotaFraction(b?.remainingFraction ?? b?.remaining_fraction);
+        if (rem === null) continue;
         const used = Math.max(0, Math.min(100, (1 - rem) * 100));
-        const tag = `${b?.window || ''} ${b?.displayName || b?.display_name || ''} ${b?.bucketId || b?.bucket_id || ''}`.toLowerCase();
-        const rst = b?.resetTime || b?.reset_time || '';
-        if (tag.includes('five') || tag.includes('5h') || tag.includes('5_hour') || tag.includes('5 hour')) {
-          if (used5h === null || used > used5h) { used5h = used; reset5h = rst || reset5h; }
-        } else if (tag.includes('week') || tag.includes('7d') || tag.includes('seven')) {
-          if (used7d === null || used > used7d) { used7d = used; reset7d = rst || reset7d; }
-        }
+        const kind = classifyAntigravityWindow(b);
+        const bid = String(b?.bucketId || b?.bucket_id || `${id}-${b?.window || kind}-${bi + 1}`).trim();
+        const blabel = String(b?.displayName || b?.display_name || b?.description || b?.window || bid).trim();
+        const resetTime = String(b?.resetTime || b?.reset_time || '').trim();
+        buckets.push({ id: bid, label: blabel, window: b?.window || '', kind, used, resetTime });
+      }
+      if (buckets.length > 0) {
+        out.push({ id, label, buckets });
       }
     }
-    return { used5h, reset5h, used7d, reset7d };
+    return out;
+  }
+
+  function parseAntigravityModelsFallback(body) {
+    const models = body?.models;
+    if (!models || typeof models !== 'object' || Array.isArray(models)) return [];
+    const pools = {
+      'claude-gpt': { id: 'claude-gpt', label: 'Claude / GPT', used: null, resetTime: '' },
+      'gemini': { id: 'gemini', label: 'Gemini', used: null, resetTime: '' }
+    };
+    for (const [mid, info] of Object.entries(models)) {
+      const qi = info?.quotaInfo || info?.quota_info;
+      if (!qi) continue;
+      const rem = normalizeQuotaFraction(qi.remainingFraction ?? qi.remaining_fraction);
+      if (rem === null) continue;
+      const used = Math.max(0, Math.min(100, (1 - rem) * 100));
+      const rst = String(qi.resetTime || qi.reset_time || '').trim();
+      const lower = mid.toLowerCase();
+      const poolKey = (lower.includes('claude') || lower.includes('gpt')) ? 'claude-gpt' : (lower.includes('gemini') ? 'gemini' : '');
+      if (!poolKey) continue;
+      const target = pools[poolKey];
+      if (target.used === null || used > target.used) {
+        target.used = used;
+        target.resetTime = rst || target.resetTime;
+      } else if (rst && (!target.resetTime || rst < target.resetTime)) {
+        target.resetTime = rst;
+      }
+    }
+    const out = [];
+    for (const p of Object.values(pools)) {
+      if (p.used !== null) {
+        out.push({
+          id: p.id,
+          label: p.label,
+          buckets: [{ id: `${p.id}-5h`, label: '5h', window: '5h', kind: '5h', used: p.used, resetTime: p.resetTime }]
+        });
+      }
+    }
+    return out;
+  }
+
+  function summarizeGroupsTo5h7d(groups) {
+    let used5h = null, reset5h = '';
+    let used7d = null, reset7d = '';
+    const simplifiedGroups = [];
+    for (const g of groups) {
+      let g5 = null, gr5 = '';
+      let g7 = null, gr7 = '';
+      for (const b of g.buckets) {
+        if (b.kind === '5h') {
+          if (g5 === null || b.used > g5) { g5 = b.used; gr5 = b.resetTime || gr5; }
+          if (used5h === null || b.used > used5h) { used5h = b.used; reset5h = b.resetTime || reset5h; }
+        } else if (b.kind === '7d') {
+          if (g7 === null || b.used > g7) { g7 = b.used; gr7 = b.resetTime || gr7; }
+          if (used7d === null || b.used > used7d) { used7d = b.used; reset7d = b.resetTime || reset7d; }
+        }
+      }
+      if (g5 !== null || g7 !== null) {
+        simplifiedGroups.push({ id: g.id, label: g.label, used5h: g5, reset5h: gr5, used7d: g7, reset7d: gr7 });
+      }
+    }
+    return { used5h, reset5h, used7d, reset7d, groups: simplifiedGroups };
   }
 
   async function probeSingleOAuthAccount(fileObj) {
@@ -2295,27 +2477,66 @@
 
     if (prov === 'antigravity') {
       const projectId = await resolveAntigravityProjectId(fileObj);
-      if (!projectId) return null;
       const headers = {
         Authorization: 'Bearer $TOKEN$',
         'Content-Type': 'application/json',
-        'User-Agent': 'antigravity/hub/2.23.0 darwin/arm64'
+        'User-Agent': 'antigravity/hub/2.24.0 darwin/arm64'
       };
-      for (const url of ANTIGRAVITY_QUOTA_URLS) {
-        try {
-          const resp = await mgmtApiCall({ authIndex, method: 'POST', url, header: headers, data: JSON.stringify({ project: projectId }) });
-          if (resp.statusCode >= 200 && resp.statusCode < 300 && resp.body) {
-            const parsed = parseAntigravityQuotaBody(resp.body);
-            if (parsed.used5h !== null || parsed.used7d !== null) {
-              return { label, provider: prov, ...parsed };
+      const collectedGroups = new Map();
+      let lastErr = '';
+      if (projectId) {
+        for (const url of ANTIGRAVITY_QUOTA_URLS) {
+          try {
+            const resp = await mgmtApiCall({ authIndex, method: 'POST', url, header: headers, data: JSON.stringify({ project: projectId }) });
+            if (resp.statusCode >= 200 && resp.statusCode < 300 && resp.body) {
+              const groups = parseAntigravityQuotaGroups(resp.body);
+              for (const g of groups) {
+                const existing = collectedGroups.get(g.id);
+                if (!existing) {
+                  collectedGroups.set(g.id, { id: g.id, label: g.label, buckets: [...g.buckets] });
+                } else {
+                  const seenIds = new Set(existing.buckets.map(b => b.id));
+                  for (const b of g.buckets) {
+                    if (!seenIds.has(b.id)) existing.buckets.push(b);
+                  }
+                }
+              }
+              const hasGemini = Array.from(collectedGroups.values()).some(g =>
+                g.label.toLowerCase().includes('gemini') || g.buckets.some(b => b.id.toLowerCase().startsWith('gemini-'))
+              );
+              if (hasGemini) break;
+            } else if (resp.statusCode >= 400) {
+              lastErr = `HTTP ${resp.statusCode}`;
             }
+          } catch (e) {
+            lastErr = String(e?.message || e || '');
           }
-        } catch (_) {}
+        }
       }
+      if (collectedGroups.size === 0) {
+        const reqBody = projectId ? JSON.stringify({ project: projectId }) : '{}';
+        for (const url of ANTIGRAVITY_MODELS_URLS) {
+          try {
+            const resp = await mgmtApiCall({ authIndex, method: 'POST', url, header: headers, data: reqBody });
+            if (resp.statusCode >= 200 && resp.statusCode < 300 && resp.body) {
+              const groups = parseAntigravityModelsFallback(resp.body);
+              for (const g of groups) collectedGroups.set(g.id, g);
+              if (collectedGroups.size > 0) break;
+            }
+          } catch (_) {}
+        }
+      }
+      if (collectedGroups.size > 0) {
+        const summary = summarizeGroupsTo5h7d(Array.from(collectedGroups.values()));
+        if (summary.used5h !== null || summary.used7d !== null) {
+          return { label, provider: prov, ...summary };
+        }
+      }
+      if (lastErr) return { label, provider: prov, error: lastErr, used5h: null, reset5h: '', used7d: null, reset7d: '', groups: [] };
       return null;
     }
 
-    if (prov === 'claude') {
+    if (prov === 'claude' || prov === 'anthropic') {
       try {
         const resp = await mgmtApiCall({
           authIndex,
@@ -2330,59 +2551,150 @@
           }
         });
         if (resp.statusCode >= 200 && resp.statusCode < 300 && resp.body) {
-          const u5 = typeof resp.body?.five_hour?.utilization === 'number' ? Math.max(0, Math.min(100, resp.body.five_hour.utilization)) : null;
-          const u7 = typeof resp.body?.seven_day?.utilization === 'number' ? Math.max(0, Math.min(100, resp.body.seven_day.utilization)) : null;
-          if (u5 !== null || u7 !== null) {
+          const u5 = normalizePercentValue(resp.body?.five_hour?.utilization);
+          const u7 = normalizePercentValue(resp.body?.seven_day?.utilization);
+          const subGroups = [];
+          const subKeys = [
+            ['seven_day_opus', 'Opus (7d)'],
+            ['seven_day_sonnet', 'Sonnet (7d)'],
+            ['seven_day_oauth_apps', 'OAuth Apps (7d)'],
+            ['seven_day_cowork', 'Cowork (7d)']
+          ];
+          for (const [k, glabel] of subKeys) {
+            const w = resp.body?.[k];
+            const gu = normalizePercentValue(w?.utilization);
+            if (gu !== null) {
+              subGroups.push({ id: k, label: glabel, used5h: null, reset5h: '', used7d: gu, reset7d: w?.resets_at || '' });
+            }
+          }
+          if (u5 !== null || u7 !== null || subGroups.length > 0) {
             return {
               label,
               provider: prov,
               used5h: u5,
               reset5h: resp.body?.five_hour?.resets_at || '',
               used7d: u7,
-              reset7d: resp.body?.seven_day?.resets_at || ''
+              reset7d: resp.body?.seven_day?.resets_at || '',
+              groups: subGroups
             };
           }
+        } else if (resp.statusCode >= 400) {
+          return { label, provider: prov, error: `HTTP ${resp.statusCode}`, used5h: null, reset5h: '', used7d: null, reset7d: '', groups: [] };
         }
-      } catch (_) {}
+      } catch (e) {
+        return { label, provider: prov, error: String(e?.message || e || ''), used5h: null, reset5h: '', used7d: null, reset7d: '', groups: [] };
+      }
       return null;
     }
 
-    if (prov === 'codex') {
+    if (prov === 'codex' || prov === 'openai') {
       try {
+        const headers = {
+          Authorization: 'Bearer $TOKEN$',
+          'Content-Type': 'application/json',
+          'User-Agent': 'codex-tui/0.149.1 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.149.1)'
+        };
+        const accId = resolveCodexChatgptAccountId(fileObj);
+        if (accId) headers['Chatgpt-Account-Id'] = accId;
         const resp = await mgmtApiCall({
           authIndex,
           method: 'GET',
           url: 'https://chatgpt.com/backend-api/wham/usage',
-          header: {
-            Authorization: 'Bearer $TOKEN$',
-            'Content-Type': 'application/json',
-            'User-Agent': 'codex-tui/0.149.1 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.149.1)'
-          }
+          header: headers
         });
         if (resp.statusCode >= 200 && resp.statusCode < 300 && resp.body) {
-          const rl = resp.body?.rate_limit || {};
-          const p5 = rl?.primary_window;
-          const p7 = rl?.secondary_window;
-          const u5 = typeof p5?.used_percent === 'number' ? Math.max(0, Math.min(100, p5.used_percent)) : null;
-          const u7 = typeof p7?.used_percent === 'number' ? Math.max(0, Math.min(100, p7.used_percent)) : null;
+          const rl = resp.body?.rate_limit ?? resp.body?.rateLimit ?? {};
+          const p1 = rl?.primary_window ?? rl?.primaryWindow;
+          const p2 = rl?.secondary_window ?? rl?.secondaryWindow;
+          const limitReached = rl?.limit_reached === true || rl?.limitReached === true || rl?.allowed === false;
+          const parseCodexWin = (w) => {
+            if (!w) return null;
+            const secs = Number(w.limit_window_seconds ?? w.limitWindowSeconds);
+            let rst = w.reset_at ?? w.resetAt ?? '';
+            if (!rst) {
+              const afterSec = Number(w.reset_after_seconds ?? w.resetAfterSeconds);
+              if (Number.isFinite(afterSec) && afterSec > 0) rst = Date.now() + afterSec * 1000;
+            }
+            let used = normalizePercentValue(w.used_percent ?? w.usedPercent);
+            if (used === null && limitReached && rst) used = 100;
+            return { used, rst, secs: Number.isFinite(secs) ? secs : null };
+          };
+          const w1 = parseCodexWin(p1);
+          const w2 = parseCodexWin(p2);
+          let win5h = null, win7d = null;
+          for (const w of [w1, w2].filter(Boolean)) {
+            if (w.secs !== null && w.secs <= 21600) {
+              if (!win5h) win5h = w;
+            } else if (w.secs !== null && w.secs >= 86400) {
+              if (!win7d) win7d = w;
+            }
+          }
+          if (!win5h && w1 && w1 !== win7d) win5h = w1;
+          if (!win7d && w2 && w2 !== win5h) win7d = w2;
+          const u5 = win5h ? win5h.used : null;
+          const u7 = win7d ? win7d.used : null;
           if (u5 !== null || u7 !== null) {
             return {
               label,
               provider: prov,
               used5h: u5,
-              reset5h: p5?.reset_at || '',
+              reset5h: win5h?.rst || '',
               used7d: u7,
-              reset7d: p7?.reset_at || ''
+              reset7d: win7d?.rst || '',
+              groups: []
             };
           }
+        } else if (resp.statusCode >= 400) {
+          return { label, provider: prov, error: `HTTP ${resp.statusCode}`, used5h: null, reset5h: '', used7d: null, reset7d: '', groups: [] };
         }
-      } catch (_) {}
+      } catch (e) {
+        return { label, provider: prov, error: String(e?.message || e || ''), used5h: null, reset5h: '', used7d: null, reset7d: '', groups: [] };
+      }
       return null;
     }
+
+    try {
+      const qResp = await mgmtFetchJSON('quota/fetch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ auth_index: authIndex, provider: prov })
+      });
+      if (qResp && Array.isArray(qResp.groups)) {
+        const groups = parseAntigravityQuotaGroups(qResp);
+        const summary = summarizeGroupsTo5h7d(groups);
+        if (summary.used5h !== null || summary.used7d !== null) {
+          return { label, provider: prov, ...summary };
+        }
+      }
+    } catch (_) {}
     return null;
   }
 
+  function computeEarliestResetMs(accounts) {
+    let earliest = 0;
+    const consider = (rst) => {
+      const ms = parseResetMs(rst);
+      if (Number.isFinite(ms) && ms > Date.now() && (!earliest || ms < earliest)) {
+        earliest = ms;
+      }
+    };
+    for (const a of accounts) {
+      consider(a.reset5h);
+      consider(a.reset7d);
+      if (Array.isArray(a.groups)) {
+        for (const g of a.groups) {
+          consider(g.reset5h);
+          consider(g.reset7d);
+        }
+      }
+    }
+    return earliest;
+  }
+
   async function fetchLiveAccountQuotas(force = false) {
+    if (authBlocked) return;
+    if (!mgmtKey) mgmtKey = getManagementKey();
+    if (!mgmtKey) return;
     if (liveQuotaState.loading) return;
     if (!force && liveQuotaState.fetchedAt && (Date.now() - liveQuotaState.fetchedAt) < LIVE_QUOTA_TTL_MS) return;
     liveQuotaState.loading = true;
@@ -2392,15 +2704,25 @@
       const data = await mgmtFetchJSON('auth-files');
       const files = Array.isArray(data?.files) ? data.files : (Array.isArray(data) ? data : []);
       const targets = files.filter(f => {
-        if (!f || f.disabled === true || f.unavailable === true) return false;
+        if (isDisabledAuthFile(f) || !(f.auth_index ?? f.authIndex)) return false;
         const prov = String(f.provider || f.type || '').trim().toLowerCase();
-        return prov === 'antigravity' || prov === 'claude' || prov === 'codex';
+        if (prov === 'antigravity' || prov === 'claude' || prov === 'anthropic' || prov === 'codex' || prov === 'openai') {
+          return true;
+        }
+        const sup = f.supports_quota ?? f.supportsQuota;
+        return sup === true || sup === 'true' || sup === '1' || Boolean(f.quota_plugin_id || f.quotaPluginId);
       });
+      liveQuotaState.hasAuthAccounts = targets.length;
       const settled = await Promise.allSettled(targets.map(probeSingleOAuthAccount));
-      const accounts = settled
+      const allResults = settled
         .filter(r => r.status === 'fulfilled' && r.value)
         .map(r => r.value);
-      liveQuotaState.accounts = accounts;
+      const validAccounts = allResults.filter(a => a.used5h !== null || a.used7d !== null);
+      if (validAccounts.length === 0 && allResults.length > 0 && allResults[0].error) {
+        liveQuotaState.error = allResults[0].error;
+      }
+      liveQuotaState.accounts = validAccounts;
+      liveQuotaState.nextResetMs = computeEarliestResetMs(validAccounts);
       liveQuotaState.fetchedAt = Date.now();
     } catch (err) {
       liveQuotaState.error = String(err?.message || err || '');
@@ -2422,25 +2744,32 @@
     const w7 = quota.window7d || { requests: 0, promptTokens: 0, outputTokens: 0, thoughtTokens: 0, weightedUsd: 0 };
 
     const liveAccs = liveQuotaState.accounts || [];
+    const hasLiveAccounts = liveAccs.length > 0;
     const live5Vals = liveAccs.map(a => a.used5h).filter(v => typeof v === 'number');
     const live7Vals = liveAccs.map(a => a.used7d).filter(v => typeof v === 'number');
     const hasLive5 = live5Vals.length > 0;
     const hasLive7 = live7Vals.length > 0;
-    const hasLive = hasLive5 || hasLive7;
+    const hasLive = hasLiveAccounts;
 
     const pct5 = hasLive5
       ? (live5Vals.reduce((s, v) => s + v, 0) / live5Vals.length)
-      : Math.min(100, (w5.weightedUsd / cap5h) * 100);
+      : (hasLiveAccounts ? null : Math.min(100, (w5.weightedUsd / cap5h) * 100));
     const pct7 = hasLive7
       ? (live7Vals.reduce((s, v) => s + v, 0) / live7Vals.length)
-      : Math.min(100, (w7.weightedUsd / cap7d) * 100);
+      : (hasLiveAccounts ? null : Math.min(100, (w7.weightedUsd / cap7d) * 100));
 
     const q5LabelEl = document.getElementById('q5hLabel');
     const q7LabelEl = document.getElementById('q7dLabel');
-    if (q5LabelEl) q5LabelEl.textContent = hasLive5 ? t('q5hLive') : t('q5hLabel');
-    if (q7LabelEl) q7LabelEl.textContent = hasLive7 ? t('q7dLive') : t('q7dLabel');
+    if (q5LabelEl) q5LabelEl.textContent = hasLiveAccounts ? t('q5hLive') : t('q5hLabel');
+    if (q7LabelEl) q7LabelEl.textContent = hasLiveAccounts ? t('q7dLive') : t('q7dLabel');
 
     const applyBar = (pctEl, barEl, pct, exact) => {
+      if (pct === null || !Number.isFinite(pct)) {
+        pctEl.textContent = '--%';
+        barEl.style.width = '0%';
+        barEl.className = 'q-fill';
+        return;
+      }
       pctEl.textContent = `${exact ? '' : '~'}${pct.toFixed(1)}%`;
       barEl.style.width = `${Math.max(pct > 0 ? 2 : 0, pct).toFixed(1)}%`;
       barEl.className = 'q-fill' + (pct >= 85 ? ' danger' : pct >= 60 ? ' warn' : '');
@@ -2448,29 +2777,46 @@
     applyBar(document.getElementById('q5hPct'), document.getElementById('q5hBar'), pct5, hasLive5);
     applyBar(document.getElementById('q7dPct'), document.getElementById('q7dBar'), pct7, hasLive7);
 
+    const updatedBadge = liveQuotaState.fetchedAt
+      ? `<span style="font-size:10px;color:var(--text-muted);font-weight:400;">${escapeHTML(t('qLiveUpdated', { t: fmtRelativeTime(new Date(liveQuotaState.fetchedAt).toISOString()) }))}</span>`
+      : '';
+    const showLiveSection = hasLiveAccounts || liveQuotaState.loading || Boolean(liveQuotaState.error) || liveQuotaState.fetchedAt > 0;
+    const fmtWinPct = (val, rst) => {
+      if (typeof val !== 'number') return '-';
+      const rStr = fmtResetCountdown(rst);
+      return `<strong>${val.toFixed(1)}%</strong>${rStr ? ` (${escapeHTML(t('qResetIn', { t: rStr }))})` : ''}`;
+    };
+
     const liveSectionHTML = `
       <div style="border-bottom:1px dashed var(--border);padding-bottom:6px;margin-bottom:2px;">
-        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px;">
           <span style="font-weight:600;color:var(--text-main);">${escapeHTML(t('qLiveTitle'))}</span>
-          <button id="refreshLiveQuotaBtn" class="btn" type="button" style="padding:1px 7px;font-size:10.5px;">↻ ${escapeHTML(t('qLiveRefresh'))}</button>
+          <div style="display:flex;align-items:center;gap:6px;">
+            ${updatedBadge}
+            <button id="refreshLiveQuotaBtn" class="btn" type="button" style="padding:1px 7px;font-size:10.5px;">↻ ${escapeHTML(t('qLiveRefresh'))}</button>
+          </div>
         </div>
         ${liveQuotaState.loading && liveAccs.length === 0
           ? `<div style="font-size:11px;color:var(--text-muted);">${escapeHTML(t('qLiveLoading'))}</div>`
           : liveAccs.length > 0
             ? liveAccs.map(a => {
-                const r5 = fmtResetCountdown(a.reset5h);
-                const r7 = fmtResetCountdown(a.reset7d);
-                const p5Str = typeof a.used5h === 'number' ? `<strong>${a.used5h.toFixed(1)}%</strong>${r5 ? ` (${escapeHTML(t('qResetIn', { t: r5 }))})` : ''}` : '-';
-                const p7Str = typeof a.used7d === 'number' ? `<strong>${a.used7d.toFixed(1)}%</strong>${r7 ? ` (${escapeHTML(t('qResetIn', { t: r7 }))})` : ''}` : '-';
+                const groupsHTML = Array.isArray(a.groups) && a.groups.length > 0
+                  ? a.groups.map(g => `<div style="color:var(--text-muted);font-size:10.5px;margin-top:2px;display:flex;justify-content:space-between;gap:6px;">
+                      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHTML(g.label)}</span>
+                      <span style="white-space:nowrap;">5h: ${fmtWinPct(g.used5h, g.reset5h)} · 7d: ${fmtWinPct(g.used7d, g.reset7d)}</span>
+                    </div>`).join('')
+                  : `<div style="color:var(--text-muted);font-size:10.5px;margin-top:1px;">5h: ${fmtWinPct(a.used5h, a.reset5h)} · 7d: ${fmtWinPct(a.used7d, a.reset7d)}</div>`;
                 return `<div style="font-size:11px;margin-bottom:4px;">
                   <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
                     <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-main);font-weight:600;">${escapeHTML(a.label)}</span>
                     <span class="badge" style="font-size:9.5px;padding:0 5px;">${escapeHTML(a.provider)}</span>
                   </div>
-                  <div style="color:var(--text-muted);font-size:10.5px;margin-top:1px;">5h: ${p5Str} · 7d: ${p7Str}</div>
+                  ${groupsHTML}
                 </div>`;
               }).join('')
-            : ''
+            : (liveQuotaState.error
+                ? `<div style="font-size:10.5px;color:var(--err);">${escapeHTML(t('qLiveError', { err: liveQuotaState.error }))}</div>`
+                : `<div style="font-size:10.5px;color:var(--text-muted);">${escapeHTML(t('qLiveEmpty'))}</div>`)
         }
       </div>`;
 
@@ -2507,7 +2853,7 @@
 
     const bodyEl = document.getElementById('quotaDetailBody');
     bodyEl.innerHTML = `
-      ${(hasLive || liveQuotaState.loading) ? liveSectionHTML : ''}
+      ${showLiveSection ? liveSectionHTML : ''}
       <div class="quota-stat-row">
         <span>⏱ <strong>${escapeHTML(t('q5hWindow'))}</strong>（${escapeHTML(t('qOkReqs', { n: w5.requests }))}）</span>
         <span>${escapeHTML(t('qInOut', { in: fmtTokens(w5.promptTokens), out: fmtTokens((w5.thoughtTokens || 0) + (w5.outputTokens || 0)) }))}</span>
@@ -2789,6 +3135,7 @@
     populateSelectOptions(keyFilter, msg.apiKeys || [], t('allKeys'), knownKeys);
     populateSelectOptions(modelFilter, msg.models || [], t('allModels'), knownModels);
     if (msg.quota) renderQuotaPanel(msg.quota);
+    fetchLiveAccountQuotas(false);
     refreshVisibleRelativeTimes();
 
     const isWatchingThisSession = (viewMode === 'merged' && msg.session && msg.session.sessionId === selectedSessionId);
@@ -3771,7 +4118,26 @@
     pageLimit = PAGE_STEP;
     syncList(false);
   }));
-  document.getElementById('refreshBtn').addEventListener('click', () => syncList(false));
+  document.getElementById('refreshBtn').addEventListener('click', () => {
+    syncList(false);
+    fetchLiveAccountQuotas(true);
+  });
+  document.getElementById('quotaBox')?.addEventListener('toggle', (e) => {
+    if (e.currentTarget?.open && (!liveQuotaState.fetchedAt || (Date.now() - liveQuotaState.fetchedAt) > 15000 || liveQuotaState.error)) {
+      fetchLiveAccountQuotas(true);
+    }
+  });
+  setInterval(() => {
+    if (document.hidden || authBlocked) return;
+    if (!mgmtKey) mgmtKey = getManagementKey();
+    if (!mgmtKey) return;
+    const now = Date.now();
+    const resetCrossed = liveQuotaState.nextResetMs > 0 && now >= liveQuotaState.nextResetMs;
+    const stale = !liveQuotaState.fetchedAt || (now - liveQuotaState.fetchedAt) >= 60000;
+    if (resetCrossed || stale) {
+      fetchLiveAccountQuotas(true);
+    }
+  }, 30000);
 
   const autoBtn = document.getElementById('autoBtn');
   function updateWSBadge() {

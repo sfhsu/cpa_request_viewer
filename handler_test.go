@@ -96,7 +96,11 @@ func TestPluginRPCMethods(t *testing.T) {
 	if !strings.Contains(uiHTML, `id="bootMask"`) {
 		t.Errorf("UI must include boot loading mask")
 	}
-	if !strings.Contains(uiHTML, "auth-files") || !strings.Contains(uiHTML, "'api-call'") || !strings.Contains(uiHTML, "retrieveUserQuotaSummary") {
+	if !strings.Contains(uiHTML, "auth-files") || !strings.Contains(uiHTML, "'api-call'") || !strings.Contains(uiHTML, "retrieveUserQuotaSummary") ||
+		!strings.Contains(uiHTML, "fetchAvailableModels") || !strings.Contains(uiHTML, "parseAntigravityQuotaGroups") ||
+		!strings.Contains(uiHTML, "quota/fetch") || !strings.Contains(uiHTML, "normalizeQuotaFraction") ||
+		!strings.Contains(uiHTML, "resolveCodexChatgptAccountId") || !strings.Contains(uiHTML, "Chatgpt-Account-Id") ||
+		!strings.Contains(uiHTML, "normalizePercentValue") {
 		t.Errorf("UI must support live per-account OAuth quota fetching via CLIProxyAPI management APIs")
 	}
 	if !strings.Contains(uiHTML, `id="dateFilter"`) || !strings.Contains(uiHTML, `id="loadMoreLogsBtn"`) {
