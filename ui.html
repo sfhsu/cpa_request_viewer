@@ -2735,6 +2735,7 @@
   function renderQuotaPanel(quota) {
     lastQuotaData = quota;
     if (!quota) return;
+    try {
     const preset = QUOTA_PRESETS[quotaPlanKey] || QUOTA_PRESETS.auto_pro;
     const accMult = preset.mult === 'auto' ? Math.max(1, quota.accountCount || 1) : preset.mult;
     const cap5h = preset.perAcc5h * accMult;
@@ -2778,7 +2779,7 @@
     applyBar(document.getElementById('q7dPct'), document.getElementById('q7dBar'), pct7, hasLive7);
 
     const updatedBadge = liveQuotaState.fetchedAt
-      ? `<span style="font-size:10px;color:var(--text-muted);font-weight:400;">${escapeHTML(t('qLiveUpdated', { t: fmtRelativeTime(new Date(liveQuotaState.fetchedAt).toISOString()) }))}</span>`
+      ? `<span style="font-size:10px;color:var(--text-muted);font-weight:400;">${escapeHTML(t('qLiveUpdated', { t: fmtCardTime(new Date(liveQuotaState.fetchedAt).toISOString()) }))}</span>`
       : '';
     const showLiveSection = hasLiveAccounts || liveQuotaState.loading || Boolean(liveQuotaState.error) || liveQuotaState.fetchedAt > 0;
     const fmtWinPct = (val, rst) => {
@@ -2878,6 +2879,9 @@
       try { localStorage.setItem('cpa-rv-quota-plan', quotaPlanKey); } catch (_) {}
       renderQuotaPanel(lastQuotaData);
     });
+    } catch (err) {
+      console.warn('[request-viewer] renderQuotaPanel error:', err);
+    }
   }
 
   function populateSelectOptions(selectEl, values, defaultLabel, setStore, desc = false) {
